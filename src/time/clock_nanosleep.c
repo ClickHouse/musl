@@ -1,6 +1,7 @@
 #include <time.h>
 #include <errno.h>
 #include "syscall.h"
+#include "clock_offset.h"
 
 #define IS32BIT(x) !((x)+0x80000000ULL>>32)
 #define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
@@ -17,6 +18,12 @@ static int __sys_nanosleep_cp(const void *req, void *rem)
 int __clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct timespec *rem)
 {
 	if (clk == CLOCK_THREAD_CPUTIME_ID) return EINVAL;
+	struct timespec unshifted;
+	long long off = __clock_offset(clk);
+	if ((flags & TIMER_ABSTIME) && off) {
+		unshifted = __clock_unshift_deadline(*req, off);
+		req = &unshifted;
+	}
 #ifdef SYS_clock_nanosleep_time64
 	time_t s = req->tv_sec;
 	long ns = req->tv_nsec;

@@ -1,4 +1,5 @@
 #include "pthread_impl.h"
+#include "clock_offset.h"
 
 #define IS32BIT(x) !((x)+0x80000000ULL>>32)
 #define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
@@ -24,6 +25,12 @@ static int pthread_mutex_timedlock_pi(pthread_mutex_t *restrict m, const struct 
 	int priv = (type & 128) ^ 128;
 	pthread_t self = __pthread_self();
 	int e;
+
+	struct timespec unshifted;
+	if (at && __clock_realtime_offset) {
+		unshifted = __clock_unshift_deadline(*at, __clock_realtime_offset);
+		at = &unshifted;
+	}
 
 	if (!priv) self->robust_list.pending = &m->_m_next;
 

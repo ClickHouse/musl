@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <sys/sysmacros.h>
 #include "syscall.h"
+#include "clock_offset.h"
 
 struct statx {
 	uint32_t stx_mask;
@@ -136,7 +137,19 @@ static int fstatat_kstat(int fd, const char *restrict path, struct stat *restric
 }
 #endif
 
-int __fstatat(int fd, const char *restrict path, struct stat *restrict st, int flag)
+static void shift_stat(struct stat *st, long long off)
+{
+	st->st_atim.tv_sec += off;
+	st->st_mtim.tv_sec += off;
+	st->st_ctim.tv_sec += off;
+#if _REDIR_TIME64
+	st->__st_atim32.tv_sec = st->st_atim.tv_sec;
+	st->__st_mtim32.tv_sec = st->st_mtim.tv_sec;
+	st->__st_ctim32.tv_sec = st->st_ctim.tv_sec;
+#endif
+}
+
+static int fstatat_kernel(int fd, const char *restrict path, struct stat *restrict st, int flag)
 {
 	int ret;
 #ifdef SYS_fstatat
@@ -149,6 +162,13 @@ int __fstatat(int fd, const char *restrict path, struct stat *restrict st, int f
 	ret = fstatat_statx(fd, path, st, flag);
 #endif
 	return __syscall_ret(ret);
+}
+
+int __fstatat(int fd, const char *restrict path, struct stat *restrict st, int flag)
+{
+	int ret = fstatat_kernel(fd, path, st, flag);
+	if (!ret && __clock_realtime_offset) shift_stat(st, __clock_realtime_offset);
+	return ret;
 }
 
 weak_alias(__fstatat, fstatat);

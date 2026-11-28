@@ -1,12 +1,18 @@
 #include <mqueue.h>
 #include <errno.h>
 #include "syscall.h"
+#include "clock_offset.h"
 
 #define IS32BIT(x) !((x)+0x80000000ULL>>32)
 #define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
 
 ssize_t mq_timedreceive(mqd_t mqd, char *restrict msg, size_t len, unsigned *restrict prio, const struct timespec *restrict at)
 {
+	struct timespec unshifted;
+	if (at && __clock_realtime_offset) {
+		unshifted = __clock_unshift_deadline(*at, __clock_realtime_offset);
+		at = &unshifted;
+	}
 #ifdef SYS_mq_timedreceive_time64
 	time_t s = at ? at->tv_sec : 0;
 	long ns = at ? at->tv_nsec : 0;
