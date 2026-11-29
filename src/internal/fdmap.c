@@ -51,7 +51,9 @@
 #define FDMAP_IORING_REGISTER_FILES2 13
 #define FDMAP_IORING_REGISTER_FILES_UPDATE2 14
 #define FDMAP_IORING_REGISTER_RING_FDS 20
+#define FDMAP_IORING_RSRC_REGISTER_SPARSE (1u << 0)
 #define FDMAP_P_PIDFD 3
+#define FDMAP_CLOSE_RANGE_UNSHARE (1u << 1)
 #define FDMAP_CLOSE_RANGE_CLOEXEC (1u << 2)
 #define FDMAP_LANDLOCK_RULE_PATH_BENEATH 1
 #define FDMAP_FSCONFIG_SET_PATH 3
@@ -64,6 +66,17 @@ hidden long __syscall_cp_c(syscall_arg_t, syscall_arg_t, syscall_arg_t, syscall_
                            syscall_arg_t, syscall_arg_t, syscall_arg_t);
 
 static volatile unsigned short generations[NUM_KERNEL_FDS];
+
+/* The largest kernel descriptor that was ever made visible to the program. A close of a
+ * range of descriptors invalidates the program-visible descriptors up to this one. */
+static volatile int max_visible_kfd;
+
+static void visible(int kfd)
+{
+	int max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+	while (kfd > max && !__atomic_compare_exchange_n(&max_visible_kfd, &max, kfd,
+	                                                 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
 
 /* Every step is invertible modulo 2^31: multiplication by an odd constant and xorshift. */
 static unsigned permute(unsigned x)
@@ -138,6 +151,7 @@ hidden long __fdmap_new_fd(long r)
 		__syscall_raw(SYS_close, r);
 		return -EMFILE;
 	}
+	visible(r);
 	return encode(r, generation(r));
 }
 
@@ -224,7 +238,10 @@ static void restore_array(int *fds, size_t n, const int *save)
 static long translated_array_syscall(int *fds, size_t n, long nr, long a, long b, long c, long d, long e, long f)
 {
 	struct saved s;
-	long r = saved_init(&s, n);
+	long r;
+	/* Nothing to translate; the kernel reports the error for a missing array. */
+	if (!fds || !n) return __syscall_raw(nr, a, b, c, d, e, f);
+	r = saved_init(&s, n);
 	if (r) return r;
 	r = translate_array(fds, n, s.fds);
 	if (!r) {
@@ -273,8 +290,10 @@ static long do_dup2(long n, long a, long b, long c)
 	}
 	r = __syscall_raw(n, a, kfd, c);
 	if (r < 0) return r;
-	if (target >= 3 && !in_vfork_child())
+	if (target >= 3 && !in_vfork_child()) {
+		visible(kfd);
 		__atomic_store_n(&generations[kfd], gen, __ATOMIC_RELAXED);
+	}
 	return target;
 }
 
@@ -471,6 +490,8 @@ static long do_io_uring_register(long a, long b, long c, long d)
 	}
 	case FDMAP_IORING_REGISTER_FILES2: {
 		struct { unsigned nr, flags; unsigned long long resv2, data, tags; } *rr = (void *)c;
+		/* A sparse table has nr empty entries and no array of descriptors. */
+		if (rr->flags & FDMAP_IORING_RSRC_REGISTER_SPARSE) break;
 		return translated_array_syscall((int *)(unsigned long)rr->data, rr->nr, SYS_io_uring_register, a, b, c, d, 0, 0);
 	}
 	case FDMAP_IORING_REGISTER_FILES_UPDATE2: {
@@ -504,7 +525,24 @@ static long do_close_range(long a, long b, long c)
 	int kfd;
 	if (last < 3) return __syscall_raw(SYS_close_range, a, b, c);
 	/* The program-visible descriptors >= 3 are exactly the kernel ones >= 3. */
-	if (first <= 3 && last >= MASK31) return __syscall_raw(SYS_close_range, a, b, c);
+	if (first <= 3 && last >= MASK31) {
+		long r = __syscall_raw(SYS_close_range, a, b, c);
+		/* The descriptors are closed (with CLOSE_RANGE_UNSHARE, in the new table of this
+		 * thread, which is the one it uses from now on): the program-visible descriptors
+		 * that referred to them must not refer to the files that reuse them. The table
+		 * is changed after the kernel has closed the descriptors, so a descriptor opened
+		 * concurrently by another thread may become invalid, but a stale descriptor never
+		 * remains valid. The child of vfork must not change the table, see above. */
+		if (!r && !(c & FDMAP_CLOSE_RANGE_CLOEXEC) && !in_vfork_child()) {
+			int max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+			for (kfd = 3; kfd <= max; kfd++) {
+				unsigned short gen = generation(kfd);
+				while (!__atomic_compare_exchange_n(&generations[kfd], &gen, (gen + 1) & GEN_MASK,
+				                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+			}
+		}
+		return r;
+	}
 	if (first != last) return -EINVAL;
 	/* A single descriptor. */
 	if ((int)first < 0 || (kfd = __fdmap_kernel(first)) < 0) return 0;
@@ -655,6 +693,7 @@ int __musl_fd_from_kernel(int kfd)
 		errno = EBADF;
 		return -1;
 	}
+	visible(kfd);
 	return encode(kfd, generation(kfd));
 }
 

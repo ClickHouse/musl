@@ -24,6 +24,26 @@ struct args {
  * The descriptors of the parent (the pipe, the descriptors to close or to duplicate) are
  * translated; the target descriptors of dup2 and open are the descriptors of the new
  * program, which are kernel descriptors. */
+
+/* The kernel descriptor that the file action op refers to by the number fd as a source
+ * (the descriptor to close, to duplicate from, or to change the directory to), or -1.
+ * If an earlier action has established this number in the child as the target of open or
+ * dup2 (and no action has closed it since), it is that kernel descriptor: so
+ * addopen(3, ...) followed by adddup2(3, 0) and addclose(3) works. Otherwise it is
+ * a descriptor of the parent. dup2 of a number to itself only resets the close-on-exec
+ * flag and does not change what the number refers to. The actions are linked from the
+ * last to the first. */
+static int source_fd(const struct fdop *op, int fd)
+{
+	const struct fdop *earlier;
+	for (earlier = op->next; earlier; earlier = earlier->next) {
+		if (earlier->fd != fd) continue;
+		if (earlier->cmd == FDOP_DUP2 && earlier->srcfd == fd) continue;
+		if (earlier->cmd == FDOP_OPEN || earlier->cmd == FDOP_DUP2) return fd;
+		if (earlier->cmd == FDOP_CLOSE) break;
+	}
+	return __fdmap_kernel(fd);
+}
 static int __sys_dup2(int old, int new)
 {
 #ifdef SYS_dup2
@@ -94,8 +114,9 @@ static int child(void *args_vp)
 		for (; op; op = op->prev) {
 			/* The descriptor this operation affects in the child. */
 			int target = op->fd;
-			if (op->cmd == FDOP_CLOSE || op->cmd == FDOP_FCHDIR)
-				target = __fdmap_kernel(op->fd);
+			if (op->cmd == FDOP_CLOSE || op->cmd == FDOP_FCHDIR
+			    || (op->cmd == FDOP_DUP2 && op->srcfd == op->fd))
+				target = source_fd(op, op->fd);
 			/* It's possible that a file operation would clobber
 			 * the pipe fd used for synchronizing with the
 			 * parent. To avoid that, we dup the pipe onto
@@ -111,12 +132,12 @@ static int child(void *args_vp)
 				if (target >= 0) __syscall_raw(SYS_close, target);
 				break;
 			case FDOP_DUP2:
-				fd = __fdmap_kernel(op->srcfd);
+				fd = source_fd(op, op->srcfd);
 				if (fd < 0 || fd == p) {
 					ret = -EBADF;
 					goto fail;
 				}
-				if (fd != op->fd) {
+				if (op->srcfd != op->fd && fd != op->fd) {
 					if ((ret=__sys_dup2(fd, op->fd))<0)
 						goto fail;
 				} else {
