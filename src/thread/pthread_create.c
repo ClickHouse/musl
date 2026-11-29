@@ -319,7 +319,7 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 			map = __mmap(0, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
 			if (map == MAP_FAILED) goto fail;
 		}
-		tsd = map + size - __pthread_tsd_size - gap;
+		tsd = map + size - __pthread_tsd_size - (gap & -64);
 		if (!stack) {
 			stack = tsd - libc.tls_size;
 			stack_limit = map + guard;
@@ -362,8 +362,9 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	 * libc.tls_size and changed from one build of the program to the next:
 	 * in one build every thread of a thread pool ran with sp == 16 (mod 32)
 	 * and a loop that passed 256-bit integers by value spent 40% more cycles
-	 * than under glibc, with a split store on every other spill. */
-	stack = (void *)(((uintptr_t)stack & -64) - 16);
+	 * than under glibc, with a split store on every other spill.
+	 * MUSL_THREAD_STACK_GAP moves it lower by the part of the gap below 64. */
+	stack = (void *)(((uintptr_t)stack & -64) - 16 - (gap & 63));
 	struct start_args *args = (void *)stack;
 	args->start_func = entry;
 	args->start_arg = arg;

@@ -19,11 +19,13 @@ weak_alias(dummy1, __init_ssp);
 #define AUX_CNT 38
 
 /* MUSL_THREAD_STACK_GAP=<bytes>, below 4096: leave that many bytes (rounded
- * down to 64) unused at the top of the stack mapping of each new thread, so
- * its TLS and stack start that much lower in their pages, like with the
- * static TLS surplus of glibc (glibc.rtld.optional_static_tls). The mapping
- * grows by a page, so the stack is not smaller. The speed of some code
- * depends on where the stacks sit in their pages, and a benchmark can compare
+ * down to 16) unused at the top of the stack mapping of each new thread, so
+ * its stack starts that much lower in its page. Its TLS moves by the gap
+ * rounded down to 64, like with the static TLS surplus of glibc
+ * (glibc.rtld.optional_static_tls), and the rest moves only the stack, so the
+ * offset of the stack in its cache line changes too. The mapping grows by a
+ * page, so the stack is not smaller. The speed of some code depends on where
+ * the stacks sit in their pages and cache lines, and a benchmark can compare
  * builds at several placements. Any other value is ignored. */
 static void init_thread_stack_gap(void)
 {
@@ -32,7 +34,7 @@ static void init_thread_stack_gap(void)
 	if (!s || !*s) return;
 	for (; *s>='0' && *s<='9' && n<4096; s++) n = 10*n + (*s-'0');
 	if (*s || n>=4096) return;
-	libc.thread_stack_gap = n & -64;
+	libc.thread_stack_gap = n & -16;
 }
 
 #ifdef __GNUC__
