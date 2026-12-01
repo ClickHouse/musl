@@ -66,6 +66,9 @@ struct pthread {
 	 * fits at any struct alignment. */
 	int rseq_state;
 	unsigned char rseq_area_buf[127];
+	/* The generations of the kernel descriptors for this thread, if it does not use the
+	 * table of descriptors of the process (see fdmap.c). */
+	volatile unsigned short *fdmap_generations;
 
 	/* Part 3 -- the positions of these fields relative to
 	 * the end of the structure is external and internal ABI. */

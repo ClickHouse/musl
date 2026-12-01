@@ -61,6 +61,7 @@
 #define FDMAP_SECCOMP 32
 #define FDMAP_FANOTIFY_MARK 33
 #define FDMAP_PIDFD_GETFD 34
+#define FDMAP_UNSHARE 35
 
 static inline __attribute__((always_inline)) int __fdmap_kind(long n)
 {
@@ -281,6 +282,7 @@ static inline __attribute__((always_inline)) int __fdmap_kind(long n)
 #ifdef SYS_pidfd_getfd
 	case SYS_pidfd_getfd: return FDMAP_PIDFD_GETFD;
 #endif
+	case SYS_unshare: return FDMAP_UNSHARE;
 	}
 #endif
 	return FDMAP_NONE;

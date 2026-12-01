@@ -27,7 +27,14 @@
  * The child of vfork and posix_spawn shares the memory with the parent, so it must not
  * change the table: the descriptors it closes remain open in the parent. vfork and
  * posix_spawn set fdmap_vfork_child in the thread descriptor, which they share with the
- * suspended parent thread, and reset it in the parent. */
+ * suspended parent thread, and reset it in the parent.
+ *
+ * The generations belong to a table of descriptors of the kernel. The threads of a
+ * process normally share one table, but unshare(CLONE_FILES) and close_range with
+ * CLOSE_RANGE_UNSHARE give the calling thread a copy of it: what the thread closes then
+ * remains open in the other threads, and the other way round. Such a thread gets its
+ * own copy of the generations as well (fdmap_generations in the thread descriptor),
+ * which the threads it creates inherit, as they inherit its table of descriptors. */
 
 #if FD_RANDOMIZATION
 
@@ -55,6 +62,7 @@
 #define FDMAP_P_PIDFD 3
 #define FDMAP_CLOSE_RANGE_UNSHARE (1u << 1)
 #define FDMAP_CLOSE_RANGE_CLOEXEC (1u << 2)
+#define FDMAP_CLONE_FILES 0x400
 #define FDMAP_LANDLOCK_RULE_PATH_BENEATH 1
 #define FDMAP_FSCONFIG_SET_PATH 3
 #define FDMAP_FSCONFIG_SET_PATH_EMPTY 4
@@ -117,9 +125,16 @@ static int decode(int u, unsigned *gen)
 	return x & (NUM_KERNEL_FDS - 1);
 }
 
+/* The generations for the table of descriptors that the calling thread uses. */
+static volatile unsigned short *table(void)
+{
+	volatile unsigned short *t = __pthread_self()->fdmap_generations;
+	return t ? t : generations;
+}
+
 static unsigned generation(int kfd)
 {
-	return __atomic_load_n(&generations[kfd], __ATOMIC_RELAXED);
+	return __atomic_load_n(&table()[kfd], __ATOMIC_RELAXED);
 }
 
 static int in_vfork_child(void)
@@ -266,7 +281,7 @@ static long do_close(long a, int cp)
 	} else {
 		/* Only one of concurrent closes of the same descriptor reaches the kernel: the
 		 * others would close an unrelated descriptor that reused the number. */
-		if (!__atomic_compare_exchange_n(&generations[kfd], &gen, (gen + 1) & GEN_MASK,
+		if (!__atomic_compare_exchange_n(&table()[kfd], &gen, (gen + 1) & GEN_MASK,
 		                                 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
 			return -EBADF;
 	}
@@ -292,7 +307,7 @@ static long do_dup2(long n, long a, long b, long c)
 	if (r < 0) return r;
 	if (target >= 3 && !in_vfork_child()) {
 		visible(kfd);
-		__atomic_store_n(&generations[kfd], gen, __ATOMIC_RELAXED);
+		__atomic_store_n(&table()[kfd], gen, __ATOMIC_RELAXED);
 	}
 	return target;
 }
@@ -633,35 +648,121 @@ static long do_io_uring_register(long a, long b, long c, long d)
 	return __syscall_raw(SYS_io_uring_register, a, b, c, d);
 }
 
+/* A syscall that gives the calling thread its own copy of the table of descriptors. The
+ * generations for the copy are allocated before the syscall, so that it does not happen
+ * if they cannot be, and are filled and put to use after it. */
+struct unshared {
+	volatile unsigned short *gens;
+	sigset_t sigs;
+};
+
+static long unshare_begin(struct unshared *u)
+{
+	long p;
+	u->gens = 0;
+	/* Without other threads, nothing else uses the generations of this one. The child of
+	 * vfork has its own table of descriptors already, and must not change the memory of
+	 * the parent. */
+	if (!libc.threads_minus_1 || in_vfork_child()) return 0;
+	p = __syscall_raw(SYS_mmap, 0, sizeof generations, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+	if ((unsigned long)p > -4096UL) return p;
+	u->gens = (volatile unsigned short *)p;
+	/* A signal handler must not use descriptors between the syscall and the switch. */
+	__block_all_sigs(&u->sigs);
+	return 0;
+}
+
+/* The generations are copied after the kernel has copied the table of descriptors. If
+ * another thread closes and reopens a descriptor in between, the descriptor of the copy
+ * does not match the generation: it is not usable in this thread, and stays open in its
+ * table like any descriptor of the other threads that it does not close. The memory is
+ * not returned when the threads that use it exit: such threads are few. */
+static void unshare_end(struct unshared *u, int done)
+{
+	if (!u->gens) return;
+	if (done) {
+		volatile unsigned short *old = table();
+		int kfd, max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+		for (kfd = 3; kfd <= max; kfd++)
+			u->gens[kfd] = __atomic_load_n(&old[kfd], __ATOMIC_RELAXED);
+		__pthread_self()->fdmap_generations = u->gens;
+	} else {
+		__syscall_raw(SYS_munmap, u->gens, sizeof generations);
+	}
+	__restore_sigs(&u->sigs);
+}
+
+static long do_unshare(long a)
+{
+	struct unshared u;
+	long r;
+	if (!(a & FDMAP_CLONE_FILES)) return __syscall_raw(SYS_unshare, a);
+	r = unshare_begin(&u);
+	if (r) return r;
+	r = __syscall_raw(SYS_unshare, a);
+	unshare_end(&u, !r);
+	return r;
+}
+
+/* Invalidates the program-visible descriptors of a kernel descriptor that was closed
+ * without the generation check of do_close. */
+static void closed(volatile unsigned short *gens, int kfd)
+{
+	unsigned short gen = __atomic_load_n(&gens[kfd], __ATOMIC_RELAXED);
+	while (!__atomic_compare_exchange_n(&gens[kfd], &gen, (gen + 1) & GEN_MASK,
+	                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
+
 static long do_close_range(long a, long b, long c)
 {
 	unsigned first = a, last = b;
-	int kfd;
-	if (last < 3) return __syscall_raw(SYS_close_range, a, b, c);
-	/* The program-visible descriptors >= 3 are exactly the kernel ones >= 3. */
-	if (first <= 3 && last >= MASK31) {
-		long r = __syscall_raw(SYS_close_range, a, b, c);
-		/* The descriptors are closed (with CLOSE_RANGE_UNSHARE, in the new table of this
-		 * thread, which is the one it uses from now on): the program-visible descriptors
-		 * that referred to them must not refer to the files that reuse them. The table
-		 * is changed after the kernel has closed the descriptors, so a descriptor opened
-		 * concurrently by another thread may become invalid, but a stale descriptor never
-		 * remains valid. The child of vfork must not change the table, see above. */
-		if (!r && !(c & FDMAP_CLOSE_RANGE_CLOEXEC) && !in_vfork_child()) {
-			int max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
-			for (kfd = 3; kfd <= max; kfd++) {
-				unsigned short gen = generation(kfd);
-				while (!__atomic_compare_exchange_n(&generations[kfd], &gen, (gen + 1) & GEN_MASK,
-				                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-			}
+	int unshare = !!(c & FDMAP_CLOSE_RANGE_UNSHARE), all = 0, kfd = -1;
+	struct unshared u;
+	long r;
+	/* The program-visible descriptors >= 3 are in no order of the kernel ones, so only
+	 * these ranges have a meaning: the standard descriptors, all descriptors, and a
+	 * single one. */
+	if (last < 3) {
+		/* Nothing to translate. */
+	} else if (first <= 3 && last >= MASK31) {
+		all = 1;
+	} else if (first != last) {
+		return -EINVAL;
+	} else {
+		if ((int)first >= 0) kfd = __fdmap_kernel(first);
+		if (kfd >= 0) {
+			if (!unshare && !(c & FDMAP_CLOSE_RANGE_CLOEXEC)) return do_close(first, 0);
+			a = b = kfd;
+		} else {
+			if (!unshare) return 0;
+			/* Not open: nothing to close, but the table of descriptors is still unshared. */
+			a = b = -1U;
 		}
-		return r;
 	}
-	if (first != last) return -EINVAL;
-	/* A single descriptor. */
-	if ((int)first < 0 || (kfd = __fdmap_kernel(first)) < 0) return 0;
-	if (c & FDMAP_CLOSE_RANGE_CLOEXEC) return __syscall_raw(SYS_close_range, kfd, kfd, c);
-	return do_close(first, 0);
+	/* With CLOSE_RANGE_UNSHARE, the kernel closes the descriptors in a copy of the table of
+	 * descriptors, which only this thread uses from now on: see unshare_begin. It is one
+	 * syscall, and not unshare followed by close_range: sandboxes may forbid unshare. */
+	if (unshare) {
+		r = unshare_begin(&u);
+		if (r) return r;
+	}
+	r = __syscall_raw(SYS_close_range, a, b, c);
+	if (unshare) unshare_end(&u, !r);
+	/* The descriptors are closed: the program-visible descriptors that referred to them
+	 * must not refer to the files that reuse them. The generations are changed after the
+	 * kernel has closed the descriptors, so a descriptor opened concurrently by another
+	 * thread may become invalid, but a stale descriptor never remains valid. The child of
+	 * vfork must not change the generations, see above. */
+	if (!r && !(c & FDMAP_CLOSE_RANGE_CLOEXEC) && !in_vfork_child()) {
+		volatile unsigned short *gens = table();
+		if (all) {
+			int max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+			for (kfd = 3; kfd <= max; kfd++) closed(gens, kfd);
+		} else if (kfd >= 3) {
+			closed(gens, kfd);
+		}
+	}
+	return r;
 }
 
 hidden long __fdmap_syscall(long n, long a, long b, long c, long d, long e, long f, int cp)
@@ -791,6 +892,8 @@ hidden long __fdmap_syscall(long n, long a, long b, long c, long d, long e, long
 		/* The second argument is a descriptor of the other process. */
 		ARG(a);
 		return __fdmap_new_fd(raw(n, a, b, c, d, e, f, cp));
+	case FDMAP_UNSHARE:
+		return do_unshare(a);
 	}
 	return raw(n, a, b, c, d, e, f, cp);
 }
