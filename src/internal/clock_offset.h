@@ -56,13 +56,16 @@ static inline long long __clock_shift_sec(long long sec, long long off)
 }
 
 /* Converts an absolute deadline on a shifted clock to the kernel's clock.
- * A deadline that maps before the epoch has already passed: it becomes
- * the earliest valid nonzero time instead of a negative one, which the
- * kernel would reject (and zero would disarm a timer). */
+ * A deadline that maps to the epoch or before it has already passed: it
+ * becomes the earliest valid nonzero time, because the kernel rejects a
+ * negative one, and zero disarms a timer instead of expiring it. A clock
+ * without an offset keeps what the caller passed. */
 static inline struct timespec __clock_unshift_deadline(struct timespec ts, long long off)
 {
+	if (!off) return ts;
 	ts.tv_sec = __clock_shift_sec(ts.tv_sec, -off);
-	if (ts.tv_sec < 0 && (unsigned long)ts.tv_nsec < 1000000000UL) {
+	if ((ts.tv_sec < 0 || (!ts.tv_sec && !ts.tv_nsec))
+	    && (unsigned long)ts.tv_nsec < 1000000000UL) {
 		ts.tv_sec = 0;
 		ts.tv_nsec = 1;
 	}
