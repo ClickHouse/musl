@@ -487,10 +487,13 @@ pid_t gettid(void);
  * an accept or open done with io_uring), which is owned by the caller: if the kernel
  * descriptor is too large to have a descriptor of the program, it is closed, and the
  * function returns -1 and sets errno to EMFILE, like the libc functions that create
- * descriptors do. */
+ * descriptors do. __musl_fd_from_kernel returns -1 for such a descriptor, which can
+ * only be inherited: nothing can use it, but __musl_close_kernel_fd closes a kernel
+ * descriptor by its number, whether it has a descriptor of the program or not. */
 int __musl_fd_to_kernel(int);
 int __musl_fd_from_kernel(int);
 int __musl_new_fd_from_kernel(int);
+int __musl_close_kernel_fd(int);
 
 #ifdef __cplusplus
 }

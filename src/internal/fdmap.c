@@ -930,6 +930,17 @@ int __musl_new_fd_from_kernel(int kfd)
 	return r;
 }
 
+int __musl_close_kernel_fd(int kfd)
+{
+	if (kfd < 0) {
+		errno = EBADF;
+		return -1;
+	}
+	/* Too large to have a program-visible descriptor: there is nothing to invalidate. */
+	if (kfd >= NUM_KERNEL_FDS) return __syscall_ret(__syscall_raw(SYS_close, kfd));
+	return __syscall_ret(do_close(kfd < 3 ? kfd : encode(kfd, generation(kfd)), 0));
+}
+
 hidden long __fdmap_vfork_ret(unsigned long r)
 {
 	__pthread_self()->fdmap_vfork_child = !r;
@@ -974,6 +985,11 @@ int __musl_new_fd_from_kernel(int kfd)
 		return -1;
 	}
 	return kfd;
+}
+
+int __musl_close_kernel_fd(int kfd)
+{
+	return __syscall_ret(__syscall_raw(SYS_close, kfd));
 }
 
 /* fd_set is the usual bitmap of descriptors, which the kernel reads as is. */
