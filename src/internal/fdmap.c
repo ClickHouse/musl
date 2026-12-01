@@ -811,6 +811,22 @@ int __musl_fd_from_kernel(int kfd)
 	return encode(kfd, generation(kfd));
 }
 
+int __musl_new_fd_from_kernel(int kfd)
+{
+	long r;
+	if (kfd < 0) {
+		errno = EBADF;
+		return -1;
+	}
+	/* Closes the descriptor if it is too large to have a program-visible one. */
+	r = __fdmap_new_fd(kfd);
+	if (r < 0) {
+		errno = -r;
+		return -1;
+	}
+	return r;
+}
+
 hidden long __fdmap_vfork_ret(unsigned long r)
 {
 	__pthread_self()->fdmap_vfork_child = !r;
@@ -845,6 +861,15 @@ int __musl_fd_to_kernel(int fd)
 
 int __musl_fd_from_kernel(int kfd)
 {
+	return kfd;
+}
+
+int __musl_new_fd_from_kernel(int kfd)
+{
+	if (kfd < 0) {
+		errno = EBADF;
+		return -1;
+	}
 	return kfd;
 }
 

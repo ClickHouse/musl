@@ -481,9 +481,16 @@ pid_t gettid(void);
 /* The file descriptors visible to the program are a pseudorandom encoding of the kernel
  * descriptors (see src/internal/fdmap.h). These convert them for code that bypasses libc:
  * __musl_fd_to_kernel returns -1 if the descriptor is not open, __musl_fd_from_kernel
- * returns the descriptor of the program for an existing kernel descriptor. */
+ * returns the descriptor of the program for an existing kernel descriptor (e.g. inherited
+ * from the parent process, or listed in /proc/self/fd), and __musl_new_fd_from_kernel does
+ * it for a descriptor that the kernel has just created for this code (e.g. the result of
+ * an accept or open done with io_uring), which is owned by the caller: if the kernel
+ * descriptor is too large to have a descriptor of the program, it is closed, and the
+ * function returns -1 and sets errno to EMFILE, like the libc functions that create
+ * descriptors do. */
 int __musl_fd_to_kernel(int);
 int __musl_fd_from_kernel(int);
+int __musl_new_fd_from_kernel(int);
 
 #ifdef __cplusplus
 }
