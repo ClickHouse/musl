@@ -139,9 +139,9 @@ static int fstatat_kstat(int fd, const char *restrict path, struct stat *restric
 
 static void shift_stat(struct stat *st, long long off)
 {
-	st->st_atim.tv_sec += off;
-	st->st_mtim.tv_sec += off;
-	st->st_ctim.tv_sec += off;
+	st->st_atim.tv_sec = __clock_shift_sec(st->st_atim.tv_sec, off);
+	st->st_mtim.tv_sec = __clock_shift_sec(st->st_mtim.tv_sec, off);
+	st->st_ctim.tv_sec = __clock_shift_sec(st->st_ctim.tv_sec, off);
 #if _REDIR_TIME64
 	st->__st_atim32.tv_sec = st->st_atim.tv_sec;
 	st->__st_mtim32.tv_sec = st->st_mtim.tv_sec;

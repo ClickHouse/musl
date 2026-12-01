@@ -19,7 +19,8 @@ int utimensat(int fd, const char *path, const struct timespec times[2], int flag
 		for (i=0; i<2; i++) {
 			unshifted[i] = times[i];
 			if (!NS_SPECIAL(times[i].tv_nsec))
-				unshifted[i].tv_sec -= __clock_realtime_offset;
+				unshifted[i].tv_sec = __clock_shift_sec(
+					times[i].tv_sec, -__clock_realtime_offset);
 		}
 		times = unshifted;
 	}

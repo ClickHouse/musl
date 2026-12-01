@@ -9,7 +9,9 @@ long long __clock_realtime_offset;
 long long __clock_monotonic_offset;
 
 /* About 31700 years: large enough for any test, small enough that adding
- * it to a time_t cannot overflow. */
+ * it to what a clock of the kernel reads cannot overflow. The times that
+ * callers pass and that file systems store have no such bound: see
+ * __clock_shift_sec. */
 #define MAX_OFFSET 1000000000000LL
 
 static int parse_int(const char *s, long long max, long long *out)

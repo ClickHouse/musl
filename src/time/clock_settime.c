@@ -11,7 +11,7 @@ int clock_settime(clockid_t clk, const struct timespec *ts)
 	long long off = __clock_offset(clk);
 	if (off) {
 		unshifted = *ts;
-		unshifted.tv_sec -= off;
+		unshifted.tv_sec = __clock_shift_sec(ts->tv_sec, -off);
 		ts = &unshifted;
 	}
 #ifdef SYS_clock_settime64

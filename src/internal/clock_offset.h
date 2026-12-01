@@ -2,6 +2,7 @@
 #define CLOCK_OFFSET_H
 
 #include <time.h>
+#include <limits.h>
 #include <features.h>
 
 /* Testing aid: the process can be made to observe shifted clocks.
@@ -43,13 +44,24 @@ static inline long long __clock_offset(clockid_t clk)
 	}
 }
 
+/* Adds an offset to a time in seconds. The offsets are bounded, but the
+ * times that callers pass and that file systems store are not, so the
+ * result saturates: a time in the far future, which often stands for
+ * "never", must not wrap around to one in the far past. */
+static inline long long __clock_shift_sec(long long sec, long long off)
+{
+	if (off > 0 && sec > LLONG_MAX - off) return LLONG_MAX;
+	if (off < 0 && sec < LLONG_MIN - off) return LLONG_MIN;
+	return sec + off;
+}
+
 /* Converts an absolute deadline on a shifted clock to the kernel's clock.
  * A deadline that maps before the epoch has already passed: it becomes
  * the earliest valid nonzero time instead of a negative one, which the
  * kernel would reject (and zero would disarm a timer). */
 static inline struct timespec __clock_unshift_deadline(struct timespec ts, long long off)
 {
-	ts.tv_sec -= off;
+	ts.tv_sec = __clock_shift_sec(ts.tv_sec, -off);
 	if (ts.tv_sec < 0 && (unsigned long)ts.tv_nsec < 1000000000UL) {
 		ts.tv_sec = 0;
 		ts.tv_nsec = 1;
