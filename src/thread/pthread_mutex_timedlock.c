@@ -26,15 +26,19 @@ static int pthread_mutex_timedlock_pi(pthread_mutex_t *restrict m, const struct 
 	pthread_t self = __pthread_self();
 	int e;
 
+	/* FUTEX_LOCK_PI takes the deadline on the kernel's clock. The wait
+	 * below takes the caller's deadline: __timedwait reads the clock with
+	 * the offset. */
 	struct timespec unshifted;
+	const struct timespec *kernel_at = at;
 	if (at && __clock_realtime_offset) {
 		unshifted = __clock_unshift_deadline(*at, __clock_realtime_offset);
-		at = &unshifted;
+		kernel_at = &unshifted;
 	}
 
 	if (!priv) self->robust_list.pending = &m->_m_next;
 
-	do e = -__futex4(&m->_m_lock, FUTEX_LOCK_PI|priv, 0, at);
+	do e = -__futex4(&m->_m_lock, FUTEX_LOCK_PI|priv, 0, kernel_at);
 	while (e==EINTR);
 	if (e) self->robust_list.pending = 0;
 
