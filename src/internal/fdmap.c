@@ -41,6 +41,9 @@
 #define FD_BITS 20
 #define NUM_KERNEL_FDS (1u << FD_BITS)
 #define GEN_MASK ((1u << (31 - FD_BITS)) - 1)
+/* Set in the entry of a kernel descriptor, next to its generation, while a close of it is
+ * between the change of the generation and the return of the kernel (see do_close). */
+#define GEN_CLOSING 0x8000u
 #define MASK31 0x7fffffffu
 
 /* Constants that the headers of this libc do not provide. */
@@ -134,7 +137,7 @@ static volatile unsigned short *table(void)
 
 static unsigned generation(int kfd)
 {
-	return __atomic_load_n(&table()[kfd], __ATOMIC_RELAXED);
+	return __atomic_load_n(&table()[kfd], __ATOMIC_RELAXED) & GEN_MASK;
 }
 
 static int in_vfork_child(void)
@@ -167,6 +170,13 @@ hidden long __fdmap_new_fd(long r)
 		return -EMFILE;
 	}
 	visible(r);
+	/* The kernel has given the number again, so the close of its previous descriptor is
+	 * complete, even if the thread that closed it has not removed the mark yet. */
+	if (!in_vfork_child()) {
+		volatile unsigned short *entry = &table()[r];
+		if (__atomic_load_n(entry, __ATOMIC_RELAXED) & GEN_CLOSING)
+			__atomic_fetch_and(entry, (unsigned short)~GEN_CLOSING, __ATOMIC_RELAXED);
+	}
 	return encode(r, generation(r));
 }
 
@@ -269,23 +279,31 @@ static long translated_array_syscall(int *fds, size_t n, long nr, long a, long b
 
 static long do_close(long a, int cp)
 {
+	volatile unsigned short *entry;
+	unsigned short cur, closing;
 	int u = a, kfd;
-	unsigned short gen;
 	unsigned g;
+	long r;
 	if (u < 3) return raw(SYS_close, a, 0, 0, 0, 0, 0, cp);
 	kfd = decode(u, &g);
 	if (kfd < 3) return -EBADF;
-	gen = g;
 	if (in_vfork_child()) {
-		if (generation(kfd) != gen) return -EBADF;
-	} else {
-		/* Only one of concurrent closes of the same descriptor reaches the kernel: the
-		 * others would close an unrelated descriptor that reused the number. */
-		if (!__atomic_compare_exchange_n(&table()[kfd], &gen, (gen + 1) & GEN_MASK,
-		                                 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-			return -EBADF;
+		if (generation(kfd) != g) return -EBADF;
+		return raw(SYS_close, kfd, 0, 0, 0, 0, 0, cp);
 	}
-	return raw(SYS_close, kfd, 0, 0, 0, 0, 0, cp);
+	/* Only one of concurrent closes of the same descriptor reaches the kernel: the others
+	 * would close an unrelated descriptor that reused the number. The descriptor is invalid
+	 * from here, but still open in the kernel until the syscall: the entry is marked for
+	 * that time, for a thread that copies the table of descriptors (see unshare_end). */
+	entry = &table()[kfd];
+	closing = ((g + 1) & GEN_MASK) | GEN_CLOSING;
+	cur = __atomic_load_n(entry, __ATOMIC_RELAXED);
+	do if ((cur & GEN_MASK) != g) return -EBADF;
+	while (!__atomic_compare_exchange_n(entry, &cur, closing, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	r = raw(SYS_close, kfd, 0, 0, 0, 0, 0, cp);
+	/* Unless the entry has changed again: the number was reused, and the mark is not of this close. */
+	__atomic_compare_exchange_n(entry, &closing, (g + 1) & GEN_MASK, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+	return r;
 }
 
 /* dup2 and dup3. The target is any number chosen by the program: it is the encoding of
@@ -649,8 +667,8 @@ static long do_io_uring_register(long a, long b, long c, long d)
 }
 
 /* A syscall that gives the calling thread its own copy of the table of descriptors. The
- * generations for the copy are allocated before the syscall, so that it does not happen
- * if they cannot be, and are filled and put to use after it. */
+ * generations for the copy are allocated and filled before the syscall, so that it does
+ * not happen if they cannot be allocated, and are put to use after it. */
 struct unshared {
 	volatile unsigned short *gens;
 	sigset_t sigs;
@@ -658,6 +676,8 @@ struct unshared {
 
 static long unshare_begin(struct unshared *u)
 {
+	volatile unsigned short *old;
+	int kfd, max;
 	long p;
 	u->gens = 0;
 	/* Without other threads, nothing else uses the generations of this one. The child of
@@ -669,22 +689,34 @@ static long unshare_begin(struct unshared *u)
 	u->gens = (volatile unsigned short *)p;
 	/* A signal handler must not use descriptors between the syscall and the switch. */
 	__block_all_sigs(&u->sigs);
+	old = table();
+	max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+	for (kfd = 3; kfd <= max; kfd++)
+		u->gens[kfd] = __atomic_load_n(&old[kfd], __ATOMIC_RELAXED);
 	return 0;
 }
 
-/* The generations are copied after the kernel has copied the table of descriptors. If
- * another thread closes and reopens a descriptor in between, the descriptor of the copy
- * does not match the generation: it is not usable in this thread, and stays open in its
- * table like any descriptor of the other threads that it does not close. The memory is
- * not returned when the threads that use it exit: such threads are few. */
+/* The other threads keep using their descriptors while the kernel copies the table. If a
+ * close of a descriptor was in the kernel when its entry was read above, or its generation
+ * has changed since, another thread has closed it at about the time of the copy, and the
+ * copy may or may not have the file that was closed: it would be open in this thread, but
+ * the program-visible descriptor that the program has for it would be invalid, and nothing
+ * could close it. So it is closed in the copy as well, as if the other thread had closed it
+ * just before the copy was made. The memory is not returned when the threads that use it
+ * exit: such threads are few. */
 static void unshare_end(struct unshared *u, int done)
 {
 	if (!u->gens) return;
 	if (done) {
 		volatile unsigned short *old = table();
 		int kfd, max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
-		for (kfd = 3; kfd <= max; kfd++)
-			u->gens[kfd] = __atomic_load_n(&old[kfd], __ATOMIC_RELAXED);
+		for (kfd = 3; kfd <= max; kfd++) {
+			unsigned short before = u->gens[kfd];
+			unsigned short gen = __atomic_load_n(&old[kfd], __ATOMIC_RELAXED) & GEN_MASK;
+			if ((before & GEN_CLOSING) || (before & GEN_MASK) != gen)
+				__syscall_raw(SYS_close, kfd);
+			u->gens[kfd] = gen;
+		}
 		__pthread_self()->fdmap_generations = u->gens;
 	} else {
 		__syscall_raw(SYS_munmap, u->gens, sizeof generations);
@@ -704,65 +736,101 @@ static long do_unshare(long a)
 	return r;
 }
 
-/* Invalidates the program-visible descriptors of a kernel descriptor that was closed
- * without the generation check of do_close. */
-static void closed(volatile unsigned short *gens, int kfd)
+/* Closes the kernel descriptors from first to last, or sets their close-on-exec flag, and
+ * invalidates the program-visible descriptors of the closed ones. The generations are
+ * changed after the kernel has closed the descriptors, so a descriptor opened
+ * concurrently by another thread may become invalid, but a stale descriptor never remains
+ * valid. Only the descriptors that were ever made visible to the program can have stale
+ * program-visible descriptors. The child of vfork must not change the generations. */
+static long close_kernel_range(unsigned first, unsigned last, unsigned flags)
 {
-	unsigned short gen = __atomic_load_n(&gens[kfd], __ATOMIC_RELAXED);
-	while (!__atomic_compare_exchange_n(&gens[kfd], &gen, (gen + 1) & GEN_MASK,
-	                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-}
-
-static long do_close_range(long a, long b, long c)
-{
-	unsigned first = a, last = b;
-	int unshare = !!(c & FDMAP_CLOSE_RANGE_UNSHARE), all = 0, kfd = -1;
-	struct unshared u;
-	long r;
-	/* The program-visible descriptors >= 3 are in no order of the kernel ones, so only
-	 * these ranges have a meaning: the standard descriptors, all descriptors, and a
-	 * single one. */
-	if (last < 3) {
-		/* Nothing to translate. */
-	} else if (first <= 3 && last >= MASK31) {
-		all = 1;
-	} else if (first != last) {
-		return -EINVAL;
-	} else {
-		if ((int)first >= 0) kfd = __fdmap_kernel(first);
-		if (kfd >= 0) {
-			if (!unshare && !(c & FDMAP_CLOSE_RANGE_CLOEXEC)) return do_close(first, 0);
-			a = b = kfd;
-		} else {
-			if (!unshare) return 0;
-			/* Not open: nothing to close, but the table of descriptors is still unshared. */
-			a = b = -1U;
-		}
-	}
-	/* With CLOSE_RANGE_UNSHARE, the kernel closes the descriptors in a copy of the table of
-	 * descriptors, which only this thread uses from now on: see unshare_begin. It is one
-	 * syscall, and not unshare followed by close_range: sandboxes may forbid unshare. */
-	if (unshare) {
-		r = unshare_begin(&u);
-		if (r) return r;
-	}
-	r = __syscall_raw(SYS_close_range, a, b, c);
-	if (unshare) unshare_end(&u, !r);
-	/* The descriptors are closed: the program-visible descriptors that referred to them
-	 * must not refer to the files that reuse them. The generations are changed after the
-	 * kernel has closed the descriptors, so a descriptor opened concurrently by another
-	 * thread may become invalid, but a stale descriptor never remains valid. The child of
-	 * vfork must not change the generations, see above. */
-	if (!r && !(c & FDMAP_CLOSE_RANGE_CLOEXEC) && !in_vfork_child()) {
+	long r = __syscall_raw(SYS_close_range, first, last, flags);
+	if (!r && !(flags & FDMAP_CLOSE_RANGE_CLOEXEC) && !in_vfork_child()) {
 		volatile unsigned short *gens = table();
-		if (all) {
-			int max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
-			for (kfd = 3; kfd <= max; kfd++) closed(gens, kfd);
-		} else if (kfd >= 3) {
-			closed(gens, kfd);
+		unsigned kfd, max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+		if (last > max) last = max;
+		for (kfd = first; kfd <= last; kfd++) {
+			unsigned short cur = __atomic_load_n(&gens[kfd], __ATOMIC_RELAXED);
+			while (!__atomic_compare_exchange_n(&gens[kfd], &cur, ((cur + 1) & GEN_MASK) | (cur & GEN_CLOSING),
+			                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 		}
 	}
 	return r;
+}
+
+/* close_range: closes the descriptors of the program with the numbers from first to last.
+ * The program-visible descriptors >= 3 are in no order of the kernel ones, so such a range
+ * is not a range of kernel descriptors, unless it has all descriptors. */
+static long do_close_range(long a, long b, long c)
+{
+	unsigned first = a, last = b, flags = c, u, kfd, run = 0;
+	int in_run = 0;
+	long r;
+	if (first > last) return -EINVAL;
+	/* A flag that is not known here could change what is done to the descriptors. */
+	if (flags & ~(FDMAP_CLOSE_RANGE_UNSHARE | FDMAP_CLOSE_RANGE_CLOEXEC)) return -EINVAL;
+
+	/* With CLOSE_RANGE_UNSHARE, the kernel makes a copy of the table of descriptors for the
+	 * calling thread first, and closes the descriptors in the copy: see unshare_begin. The
+	 * copy is made here by a call that closes nothing, and the rest is done without the
+	 * flag. It is not done with unshare, which sandboxes may forbid. */
+	if (flags & FDMAP_CLOSE_RANGE_UNSHARE) {
+		struct unshared un;
+		r = unshare_begin(&un);
+		if (r) return r;
+		r = __syscall_raw(SYS_close_range, -1U, -1U, flags);
+		unshare_end(&un, !r);
+		if (r) return r;
+		flags &= ~FDMAP_CLOSE_RANGE_UNSHARE;
+	}
+
+	/* The standard descriptors are not translated. */
+	if (first < 3) {
+		r = __syscall_raw(SYS_close_range, first, last < 2 ? last : 2, flags);
+		if (r || last < 3) return r;
+		first = 3;
+	}
+
+	/* All descriptors, also the kernel ones that have no program-visible descriptor. */
+	if (first == 3 && last >= MASK31) return close_kernel_range(3, -1U, flags);
+
+	/* A short range, usually of one descriptor: every number in it is tried. A number that
+	 * is not an open descriptor is skipped, like in the kernel. */
+	if (last - first < NUM_KERNEL_FDS) {
+		if (last > MASK31) last = MASK31;
+		for (u = first; u <= last; u++) {
+			if (flags & FDMAP_CLOSE_RANGE_CLOEXEC) {
+				int k = __fdmap_kernel(u);
+				r = k < 0 ? 0 : __syscall_raw(SYS_close_range, k, k, flags);
+			} else {
+				r = do_close(u, 0);
+				if (r == -EBADF) r = 0;
+			}
+			if (r) return r;
+		}
+		return 0;
+	}
+
+	/* A long range: the kernel descriptors whose program-visible descriptors are in it are
+	 * found, and closed in runs. */
+	for (kfd = 3; kfd < NUM_KERNEL_FDS; kfd++) {
+		u = encode(kfd, generation(kfd));
+		if (first <= u && u <= last) {
+			if (!in_run) run = kfd;
+			in_run = 1;
+		} else if (in_run) {
+			r = close_kernel_range(run, kfd - 1, flags);
+			if (r) return r;
+			in_run = 0;
+		}
+	}
+	/* A range up to the largest number also has the kernel descriptors that have no
+	 * program-visible descriptor, like the range of all descriptors. */
+	if (last >= MASK31) {
+		if (!in_run) run = NUM_KERNEL_FDS;
+		return close_kernel_range(run, -1U, flags);
+	}
+	return in_run ? close_kernel_range(run, NUM_KERNEL_FDS - 1, flags) : 0;
 }
 
 hidden long __fdmap_syscall(long n, long a, long b, long c, long d, long e, long f, int cp)
