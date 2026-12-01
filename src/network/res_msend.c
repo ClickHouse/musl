@@ -59,6 +59,128 @@ static int start_tcp(struct pollfd *pfd, int family, const void *sa, socklen_t s
 	return -1;
 }
 
+/* Errors that mean the nameserver cannot be reached at all, either
+ * reported synchronously by sendto or asynchronously by ICMP. Other
+ * errors, such as ENOBUFS or EMSGSIZE, are transient or specific to
+ * one packet, and are left to the timeout. */
+static int is_unreachable(int err)
+{
+	switch (err) {
+	case ECONNREFUSED:
+	case EHOSTUNREACH:
+	case ENETUNREACH:
+	case EHOSTDOWN:
+	case ENETDOWN:
+	case EADDRNOTAVAIL:
+		return 1;
+	}
+	return 0;
+}
+
+/* Whether the destination of an error, sa, is the nameserver ns. Unlike
+ * for replies, this does not compare the whole sockaddr, because the
+ * kernel does not fill the address of an error the same way. The scope is
+ * compared, because the same link-local address on different interfaces
+ * is a different nameserver. The kernel sets it for link-local addresses
+ * only, as they are in the configuration. */
+static int is_ns(const union sa *sa, const union sa *ns, int family)
+{
+	if (family == AF_INET6)
+		return sa->sin6.sin6_family == AF_INET6
+			&& sa->sin6.sin6_port == ns->sin6.sin6_port
+			&& sa->sin6.sin6_scope_id == ns->sin6.sin6_scope_id
+			&& !memcmp(&sa->sin6.sin6_addr, &ns->sin6.sin6_addr, 16);
+	return sa->sin.sin_family == AF_INET
+		&& sa->sin.sin_port == ns->sin.sin_port
+		&& sa->sin.sin_addr.s_addr == ns->sin.sin_addr.s_addr;
+}
+
+/* Layout of struct sock_extended_err from the Linux uapi header
+ * linux/errqueue.h, which is not part of the libc headers. */
+struct ee {
+	uint32_t ee_errno;
+	uint8_t ee_origin, ee_type, ee_code, ee_pad;
+	uint32_t ee_info, ee_data;
+};
+
+static void mark_dead(unsigned char *ns_dead, int *ndead, int j)
+{
+	if (!ns_dead[j]) {
+		ns_dead[j] = 1;
+		++*ndead;
+	}
+}
+
+/* Read the queue of ICMP errors, and mark the nameservers they come
+ * from as unreachable. Return the number of errors read. */
+static int drain_errors(int fd, socklen_t sl, const union sa *ns, int nns,
+	int family, unsigned char *ns_dead, int *ndead)
+{
+	int n = 0;
+	for (;;) {
+		union sa from;
+		union {
+			struct cmsghdr align;
+			char buf[CMSG_SPACE(sizeof(struct ee) + sizeof(union sa))];
+		} cbuf;
+		struct msghdr mh = {
+			.msg_name = (void *)&from,
+			.msg_namelen = sl,
+			.msg_control = cbuf.buf,
+			.msg_controllen = sizeof cbuf.buf
+		};
+		struct cmsghdr *c;
+		int j;
+		if (recvmsg(fd, &mh, MSG_ERRQUEUE) < 0) break;
+		n++;
+		for (c=CMSG_FIRSTHDR(&mh); c; c=CMSG_NXTHDR(&mh, c)) {
+			struct ee e;
+			if (!(c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR)
+			    && !(c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR))
+				continue;
+			memcpy(&e, CMSG_DATA(c), sizeof e);
+			if (!is_unreachable(e.ee_errno)) continue;
+			/* Mark every matching entry, as the same nameserver
+			 * can be listed more than once. */
+			for (j=0; j<nns; j++)
+				if (is_ns(&from, &ns[j], family))
+					mark_dead(ns_dead, ndead, j);
+		}
+	}
+	return n;
+}
+
+/* Send a query to nameserver j. With IP_RECVERR, a pending ICMP error of
+ * an earlier datagram, possibly to another nameserver, makes sendto fail
+ * with that error without sending, and clears it. So on failure, read the
+ * queued errors, which attributes them to the nameservers they come from,
+ * and send again. The nameserver is marked unreachable only when sendto
+ * fails twice in a row with no error queued, such as with no route when
+ * the loopback is down. The number of tries is bounded, and running out
+ * of them does not mark the nameserver. */
+static void send_query(int fd, const unsigned char *q, int ql, socklen_t sl,
+	const union sa *ns, int nns, int j, int family,
+	unsigned char *ns_dead, int *ndead)
+{
+	int clean = 0;
+	for (int k=0; k<4 && !ns_dead[j]; k++) {
+		int err;
+		if (sendto(fd, q, ql, MSG_NOSIGNAL, (void *)&ns[j], sl) >= 0)
+			return;
+		err = errno;
+		if (drain_errors(fd, sl, ns, nns, family, ns_dead, ndead)) {
+			clean = 0;
+			continue;
+		}
+		if (!is_unreachable(err)) return;
+		if (clean) {
+			mark_dead(ns_dead, ndead, j);
+			return;
+		}
+		clean = 1;
+	}
+}
+
 static void step_mh(struct msghdr *mh, size_t n)
 {
 	/* Adjust iovec in msghdr to skip first n bytes. */
@@ -82,10 +204,9 @@ int __res_msend_rc(int nqueries, const unsigned char *const *queries,
 {
 	int fd;
 	int timeout, attempts, retry_interval, servfail_retry;
-	union {
-		struct sockaddr_in6 sin6;
-		struct sockaddr_in sin;
-	} sa = {0}, ns[MAXNS] = {{0}};
+	union sa sa = {0}, ns[MAXNS] = {{0}};
+	unsigned char ns_dead[MAXNS] = {0};
+	int ndead = 0;
 	socklen_t sl = sizeof sa.sin;
 	int nns = 0;
 	int family = AF_INET;
@@ -151,6 +272,16 @@ int __res_msend_rc(int nqueries, const unsigned char *const *queries,
 		}
 	}
 
+	/* Ask for ICMP errors on the unconnected socket, so that a nameserver
+	 * which is not listening, such as a local stub resolver inside a
+	 * network namespace, is reported right away instead of only by the
+	 * timeout. IPv4 errors on an IPv6 socket need IP_RECVERR too. */
+	if (fd >= 0) {
+		setsockopt(fd, IPPROTO_IP, IP_RECVERR, &(int){1}, sizeof(int));
+		if (family == AF_INET6)
+			setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &(int){1}, sizeof(int));
+	}
+
 	sa.sin.sin_family = family;
 	if (fd < 0 || bind(fd, (void *)&sa, sl) < 0) {
 		if (fd >= 0) close(fd);
@@ -183,20 +314,34 @@ int __res_msend_rc(int nqueries, const unsigned char *const *queries,
 		for (i=0; i<nqueries && alens[i]>0; i++);
 		if (i==nqueries) break;
 
+		/* Stop waiting if no nameserver can be reached, unless a
+		 * TCP query is still in progress. This is reported as no
+		 * reply, the same way as the timeout. */
+		if (ndead == nns) {
+			for (i=0; i<nqueries && alens[i]>=0; i++);
+			if (i==nqueries) break;
+		}
+
 		if (t2-t1 >= retry_interval) {
 			/* Query all configured namservers in parallel */
 			for (i=0; i<nqueries; i++)
 				if (!alens[i])
 					for (j=0; j<nns; j++)
-						sendto(fd, queries[i],
-							qlens[i], MSG_NOSIGNAL,
-							(void *)&ns[j], sl);
+						send_query(fd, queries[i],
+							qlens[i], sl, ns, nns, j,
+							family, ns_dead, &ndead);
 			t1 = t2;
 			servfail_retry = 2 * nqueries;
+			if (ndead == nns) continue;
 		}
 
 		/* Wait for a response, or until time to retry */
 		if (poll(pfd, nqueries+1, t1+retry_interval-t2) <= 0) continue;
+
+		/* Drain the queue of ICMP errors, and mark the nameservers
+		 * they come from as unreachable. */
+		if (pfd[nqueries].revents & POLLERR)
+			drain_errors(fd, sl, ns, nns, family, ns_dead, &ndead);
 
 		while (next < nqueries) {
 			struct msghdr mh = {
@@ -234,9 +379,9 @@ int __res_msend_rc(int nqueries, const unsigned char *const *queries,
 				break;
 			case 2:
 				if (servfail_retry && servfail_retry--)
-					sendto(fd, queries[i],
-						qlens[i], MSG_NOSIGNAL,
-						(void *)&ns[j], sl);
+					send_query(fd, queries[i],
+						qlens[i], sl, ns, nns, j,
+						family, ns_dead, &ndead);
 			default:
 				continue;
 			}
