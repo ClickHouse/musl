@@ -1,6 +1,7 @@
 #define _BSD_SOURCE
 #include <unistd.h>
 #include <time.h>
+#include <errno.h>
 #include "syscall.h"
 #include "futex.h"
 #include "clock_offset.h"
@@ -14,7 +15,7 @@
 /* Programs that call futex directly with an absolute timeout (for example
  * abseil, with FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME) compute the deadline
  * from clock_gettime, so it has to be converted back to the kernel's clock. */
-static syscall_arg_t futex_timeout(syscall_arg_t op, syscall_arg_t timeout, struct timespec *buf)
+static syscall_arg_t futex_timeout(long n, syscall_arg_t op, syscall_arg_t timeout, struct timespec *buf)
 {
 	clockid_t clk;
 	switch (op & ~(FUTEX_PRIVATE|FUTEX_CLOCK_REALTIME)) {
@@ -31,6 +32,16 @@ static syscall_arg_t futex_timeout(syscall_arg_t op, syscall_arg_t timeout, stru
 	}
 	long long off = __clock_offset(clk);
 	if (!timeout || !off) return timeout;
+
+	/* syscall passes its arguments on as they are, and the kernel
+	 * answers a timeout that cannot be read with EFAULT, so reading it
+	 * must not fault here. The kernel checks it first: this wait reads a
+	 * timeout of the same layout and returns at once, because the value
+	 * does not match. If it reports EFAULT, the timeout is left alone
+	 * and the call itself gets the same answer. */
+	if (__syscall(n, &(int){0}, FUTEX_WAIT|FUTEX_PRIVATE, 1, timeout) == -EFAULT)
+		return timeout;
+
 	*buf = __clock_unshift_deadline(*(const struct timespec *)timeout, off);
 	return (syscall_arg_t)buf;
 }
@@ -54,6 +65,6 @@ long syscall(long n, ...)
 #else
 	if (n == SYS_futex)
 #endif
-		d = futex_timeout(b, d, &buf);
+		d = futex_timeout(n, b, d, &buf);
 	return __syscall_ret(__syscall(n,a,b,c,d,e,f));
 }
