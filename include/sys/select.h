@@ -27,8 +27,12 @@ typedef struct {
  * kernel descriptors (see src/internal/fdmap.h), so fd_set is a bitmap of kernel
  * descriptors: the macros translate the descriptor, and select passes the sets to the
  * kernel as is. Like without the translation, only kernel descriptors below FD_SETSIZE
- * fit; other descriptors are not added and are never reported as set. */
+ * fit; other descriptors are not added and are never reported as set.
+ * A descriptor that is not open (e.g. used after close) cannot be put in the bitmap:
+ * FD_SET of it marks the calling thread instead, and the next select or pselect of
+ * that thread fails with EBADF, like the kernel does for a set with such a descriptor. */
 int __musl_fd_to_kernel(int);
+void __musl_fd_set_not_open(void);
 
 static __inline int __fd_set_index(int __d)
 {
@@ -38,8 +42,9 @@ static __inline int __fd_set_index(int __d)
 
 static __inline void __fd_set_add(fd_set *__s, int __d)
 {
-	int __k = __fd_set_index(__d);
-	if (__k >= 0) __s->fds_bits[__k/(8*sizeof(long))] |= 1UL<<(__k%(8*sizeof(long)));
+	int __k = __musl_fd_to_kernel(__d);
+	if ((unsigned)__k < FD_SETSIZE) __s->fds_bits[__k/(8*sizeof(long))] |= 1UL<<(__k%(8*sizeof(long)));
+	else if (__k < 0) __musl_fd_set_not_open();
 }
 
 static __inline void __fd_set_remove(fd_set *__s, int __d)

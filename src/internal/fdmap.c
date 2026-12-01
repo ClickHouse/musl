@@ -355,6 +355,11 @@ static long do_poll(long n, long a, long b, long c, long d, long e, int cp)
  * descriptor plus one, which says nothing about the kernel ones. */
 static long do_select(long n, long a, long b, long c, long d, long e, long f, int cp)
 {
+	struct pthread *self = __pthread_self();
+	if (self->fdmap_select_not_open) {
+		self->fdmap_select_not_open = 0;
+		return -EBADF;
+	}
 	if (a > 3) a = FD_SETSIZE;
 	return raw(n, a, b, c, d, e, f, cp);
 }
@@ -686,6 +691,11 @@ int __musl_fd_to_kernel(int fd)
 	return __fdmap_kernel(fd);
 }
 
+void __musl_fd_set_not_open(void)
+{
+	__pthread_self()->fdmap_select_not_open = 1;
+}
+
 int __musl_fd_from_kernel(int kfd)
 {
 	if (kfd < 3) return kfd;
@@ -732,6 +742,10 @@ int __musl_fd_to_kernel(int fd)
 int __musl_fd_from_kernel(int kfd)
 {
 	return kfd;
+}
+
+void __musl_fd_set_not_open(void)
+{
 }
 
 hidden long __fdmap_vfork_ret(unsigned long r)

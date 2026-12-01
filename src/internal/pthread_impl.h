@@ -39,6 +39,8 @@ struct pthread {
 	volatile unsigned char canceldisable, cancelasync;
 	/* Set in the child of vfork or posix_spawn, which shares the memory with the parent (see fdmap.c). */
 	volatile unsigned char fdmap_vfork_child;
+	/* Set by FD_SET of a descriptor that is not open; the next select fails with EBADF (see fdmap.c). */
+	unsigned char fdmap_select_not_open;
 	unsigned char tsd_used:1;
 	unsigned char dlerror_flag:1;
 	unsigned char *map_base;
