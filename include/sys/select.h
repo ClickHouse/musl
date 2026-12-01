@@ -24,45 +24,34 @@ typedef struct {
 } fd_set;
 
 /* The file descriptors visible to the program are a pseudorandom encoding of the
- * kernel descriptors (see src/internal/fdmap.h), so fd_set is a bitmap of kernel
- * descriptors: the macros translate the descriptor, and select passes the sets to the
- * kernel as is. Like without the translation, only kernel descriptors below FD_SETSIZE
- * fit; other descriptors are not added and are never reported as set.
- * A descriptor that is not open (e.g. used after close) cannot be put in the bitmap:
- * FD_SET of it marks the calling thread instead, and the next select or pselect of
- * that thread fails with EBADF, like the kernel does for a set with such a descriptor. */
-int __musl_fd_to_kernel(int);
-void __musl_fd_set_not_open(void);
-
-static __inline int __fd_set_index(int __d)
-{
-	int __k = __musl_fd_to_kernel(__d);
-	return (unsigned)__k < FD_SETSIZE ? __k : -1;
-}
-
-static __inline void __fd_set_add(fd_set *__s, int __d)
-{
-	int __k = __musl_fd_to_kernel(__d);
-	if ((unsigned)__k < FD_SETSIZE) __s->fds_bits[__k/(8*sizeof(long))] |= 1UL<<(__k%(8*sizeof(long)));
-	else if (__k < 0) __musl_fd_set_not_open();
-}
-
-static __inline void __fd_set_remove(fd_set *__s, int __d)
-{
-	int __k = __fd_set_index(__d);
-	if (__k >= 0) __s->fds_bits[__k/(8*sizeof(long))] &= ~(1UL<<(__k%(8*sizeof(long))));
-}
-
-static __inline int __fd_set_contains(const fd_set *__s, int __d)
-{
-	int __k = __fd_set_index(__d);
-	return __k >= 0 && !!(__s->fds_bits[__k/(8*sizeof(long))] & (1UL<<(__k%(8*sizeof(long)))));
-}
+ * kernel descriptors (see src/internal/fdmap.h): they are large numbers, so fd_set
+ * cannot be a bitmap indexed by the descriptor. It is a list of descriptors of the
+ * same size instead: it holds up to 32 descriptors with any numbers, and a set of
+ * zero bytes is empty, so FD_ZERO, memset and assignment of sets work as usual.
+ *
+ * FD_SET, FD_CLR and FD_ISSET only edit the list and do not look at whether the
+ * descriptor is open, so they also work for a descriptor that is already closed
+ * (close and then FD_CLR). select and pselect translate the sets for the kernel at
+ * the time of the call:
+ * - a descriptor that is not open at that time (e.g. used after close) makes them
+ *   fail with EBADF, like the kernel does, even if the kernel descriptor was reused
+ *   by another file;
+ * - the kernel descriptor can be any, also above FD_SETSIZE: there is no bitmap of
+ *   FD_SETSIZE bits to overflow;
+ * - FD_SET of more descriptors than fit makes them fail with EINVAL until FD_ZERO,
+ *   and FD_SET of a negative descriptor makes them fail with EBADF until FD_CLR of it
+ *   or FD_ZERO.
+ * The sets must be changed only with these macros. Without the randomization
+ * (FD_RANDOMIZATION=0), fd_set is the usual bitmap, and the descriptors that do
+ * not fit in it are not added. */
+void __musl_fd_set_add(fd_set *, int);
+void __musl_fd_set_remove(fd_set *, int);
+int __musl_fd_set_contains(const fd_set *, int);
 
 #define FD_ZERO(s) do { int __i; unsigned long *__b=(s)->fds_bits; for(__i=sizeof (fd_set)/sizeof (long); __i; __i--) *__b++=0; } while(0)
-#define FD_SET(d, s)   __fd_set_add((s), (d))
-#define FD_CLR(d, s)   __fd_set_remove((s), (d))
-#define FD_ISSET(d, s) __fd_set_contains((s), (d))
+#define FD_SET(d, s)   __musl_fd_set_add((s), (d))
+#define FD_CLR(d, s)   __musl_fd_set_remove((s), (d))
+#define FD_ISSET(d, s) __musl_fd_set_contains((s), (d))
 
 int select (int, fd_set *__restrict, fd_set *__restrict, fd_set *__restrict, struct timeval *__restrict);
 int pselect (int, fd_set *__restrict, fd_set *__restrict, fd_set *__restrict, const struct timespec *__restrict, const sigset_t *__restrict);

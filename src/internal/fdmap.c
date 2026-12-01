@@ -350,18 +350,127 @@ static long do_poll(long n, long a, long b, long c, long d, long e, int cp)
 	return r;
 }
 
-/* fd_set is a bitmap of kernel descriptors (see sys/select.h): the sets are passed as is.
+/* fd_set is a list of descriptors (see sys/select.h): a slot holds the descriptor plus
+ * one, zero if it is empty, or one of the marks below. */
+#define SELECT_SLOTS (sizeof(fd_set) / sizeof(unsigned))
+#define SELECT_NEGATIVE 0xfffffffeu /* FD_SET of a negative descriptor */
+#define SELECT_TOO_MANY 0xffffffffu /* FD_SET of more descriptors than fit */
+
+static unsigned select_slot(const fd_set *set, size_t i)
+{
+	unsigned v;
+	memcpy(&v, (const char *)set + i * sizeof v, sizeof v);
+	return v;
+}
+
+static void select_set_slot(fd_set *set, size_t i, unsigned v)
+{
+	memcpy((char *)set + i * sizeof v, &v, sizeof v);
+}
+
+static unsigned select_value(int fd)
+{
+	return fd < 0 ? SELECT_NEGATIVE : fd + 1u;
+}
+
+void __musl_fd_set_add(fd_set *set, int fd)
+{
+	unsigned v = select_value(fd);
+	size_t i, empty = SELECT_SLOTS;
+	for (i = 0; i < SELECT_SLOTS; i++) {
+		unsigned x = select_slot(set, i);
+		if (x == v) return;
+		if (!x && empty == SELECT_SLOTS) empty = i;
+	}
+	if (empty == SELECT_SLOTS) {
+		/* The set is not usable until FD_ZERO: select fails with EINVAL. */
+		empty = SELECT_SLOTS - 1;
+		v = SELECT_TOO_MANY;
+	}
+	select_set_slot(set, empty, v);
+}
+
+void __musl_fd_set_remove(fd_set *set, int fd)
+{
+	unsigned v = select_value(fd);
+	size_t i;
+	for (i = 0; i < SELECT_SLOTS; i++)
+		if (select_slot(set, i) == v) select_set_slot(set, i, 0);
+}
+
+int __musl_fd_set_contains(const fd_set *set, int fd)
+{
+	unsigned v = select_value(fd);
+	size_t i;
+	for (i = 0; i < SELECT_SLOTS; i++)
+		if (select_slot(set, i) == v) return 1;
+	return 0;
+}
+
+/* select and pselect. The lists of descriptors are translated to bitmaps of kernel
+ * descriptors for the kernel, and the descriptors that are not ready are removed from the
+ * lists afterwards. The descriptors are checked here, at the time of the call, like the
+ * kernel checks them: one that is not open fails the call with EBADF.
+ *
  * The number of descriptors given by the program is the largest program-visible
- * descriptor plus one, which says nothing about the kernel ones. */
+ * descriptor plus one, which says nothing about the kernel ones, so all descriptors of
+ * the sets are used. Only a number up to 3 keeps its meaning (0, 1 and 2 are not
+ * translated): the descriptors that are not below it are ignored and left in the sets. */
 static long do_select(long n, long a, long b, long c, long d, long e, long f, int cp)
 {
-	struct pthread *self = __pthread_self();
-	if (self->fdmap_select_not_open) {
-		self->fdmap_select_not_open = 0;
-		return -EBADF;
+	enum { WORD_BITS = 8 * sizeof(long), LOCAL_WORDS = FD_SETSIZE / WORD_BITS };
+	fd_set *sets[3] = { (fd_set *)b, (fd_set *)c, (fd_set *)d };
+	int kfds[3][SELECT_SLOTS];
+	unsigned long local[3 * LOCAL_WORDS], *bits = local;
+	size_t words, size = 0, i;
+	int j, max = -1;
+	long r;
+
+	if (a < 0) return -EINVAL;
+	for (j = 0; j < 3; j++) {
+		for (i = 0; i < SELECT_SLOTS; i++) {
+			unsigned v = sets[j] ? select_slot(sets[j], i) : 0;
+			int kfd;
+			kfds[j][i] = -1;
+			if (!v) continue;
+			if (v == SELECT_TOO_MANY) return -EINVAL;
+			if (v - 1 > MASK31) return -EBADF;
+			if (a <= 3 && v - 1 >= a) continue;
+			kfd = __fdmap_kernel(v - 1);
+			if (kfd < 0) return -EBADF;
+			kfds[j][i] = kfd;
+			if (kfd > max) max = kfd;
+		}
 	}
-	if (a > 3) a = FD_SETSIZE;
-	return raw(n, a, b, c, d, e, f, cp);
+
+	/* The bitmaps are as large as the largest kernel descriptor needs. They go to an
+	 * anonymous mapping if they are large, like the arrays of struct saved. */
+	words = (max + 1 + WORD_BITS - 1) / WORD_BITS;
+	if (words > LOCAL_WORDS) {
+		size = 3 * words * sizeof(long);
+		r = __syscall_raw(SYS_mmap, 0, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+		if ((unsigned long)r > -4096UL) return r;
+		bits = (unsigned long *)r;
+	} else {
+		memset(local, 0, sizeof local);
+	}
+	for (j = 0; j < 3; j++)
+		for (i = 0; i < SELECT_SLOTS; i++)
+			if (kfds[j][i] >= 0)
+				bits[j * words + kfds[j][i] / WORD_BITS] |= 1UL << (kfds[j][i] % WORD_BITS);
+
+	r = raw(n, max + 1, sets[0] ? (long)bits : 0, sets[1] ? (long)(bits + words) : 0,
+	        sets[2] ? (long)(bits + 2 * words) : 0, e, f, cp);
+
+	/* On an error the sets are not changed. */
+	if (r >= 0)
+		for (j = 0; j < 3; j++)
+			for (i = 0; i < SELECT_SLOTS; i++)
+				if (kfds[j][i] >= 0 && !(bits[j * words + kfds[j][i] / WORD_BITS] & (1UL << (kfds[j][i] % WORD_BITS))))
+					select_set_slot(sets[j], i, 0);
+
+	if (size) __syscall_raw(SYS_munmap, bits, size);
+	return r;
 }
 
 static size_t cmsg_count_fds(struct msghdr *m)
@@ -691,11 +800,6 @@ int __musl_fd_to_kernel(int fd)
 	return __fdmap_kernel(fd);
 }
 
-void __musl_fd_set_not_open(void)
-{
-	__pthread_self()->fdmap_select_not_open = 1;
-}
-
 int __musl_fd_from_kernel(int kfd)
 {
 	if (kfd < 3) return kfd;
@@ -744,8 +848,22 @@ int __musl_fd_from_kernel(int kfd)
 	return kfd;
 }
 
-void __musl_fd_set_not_open(void)
+/* fd_set is the usual bitmap of descriptors, which the kernel reads as is. */
+#define SELECT_WORD_BITS (8 * sizeof(long))
+
+void __musl_fd_set_add(fd_set *set, int fd)
 {
+	if ((unsigned)fd < FD_SETSIZE) set->fds_bits[fd / SELECT_WORD_BITS] |= 1UL << (fd % SELECT_WORD_BITS);
+}
+
+void __musl_fd_set_remove(fd_set *set, int fd)
+{
+	if ((unsigned)fd < FD_SETSIZE) set->fds_bits[fd / SELECT_WORD_BITS] &= ~(1UL << (fd % SELECT_WORD_BITS));
+}
+
+int __musl_fd_set_contains(const fd_set *set, int fd)
+{
+	return (unsigned)fd < FD_SETSIZE && (set->fds_bits[fd / SELECT_WORD_BITS] & (1UL << (fd % SELECT_WORD_BITS)));
 }
 
 hidden long __fdmap_vfork_ret(unsigned long r)
