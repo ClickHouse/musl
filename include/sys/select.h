@@ -19,15 +19,18 @@ extern "C" {
 
 typedef unsigned long fd_mask;
 
+/* A list of descriptors, see below: the number of descriptors and FD_SETSIZE descriptors,
+ * each in an int. Without the randomization only the first FD_SETSIZE bits are used. */
 typedef struct {
-	unsigned long fds_bits[FD_SETSIZE / 8 / sizeof(long)];
+	unsigned long fds_bits[(FD_SETSIZE + 2) * sizeof(int) / sizeof(long)];
 } fd_set;
 
 /* The file descriptors visible to the program are a pseudorandom encoding of the
  * kernel descriptors (see src/internal/fdmap.h): they are large numbers, so fd_set
- * cannot be a bitmap indexed by the descriptor. It is a list of descriptors of the
- * same size instead: it holds up to 32 descriptors with any numbers, and a set of
- * zero bytes is empty, so FD_ZERO, memset and assignment of sets work as usual.
+ * cannot be a bitmap indexed by the descriptor. It is a list of descriptors instead:
+ * it holds up to FD_SETSIZE descriptors with any numbers, and a set of zero bytes is
+ * empty, so FD_ZERO, memset and assignment of sets work as usual. It is larger than
+ * the bitmap of FD_SETSIZE bits.
  *
  * FD_SET, FD_CLR and FD_ISSET only edit the list and do not look at whether the
  * descriptor is open, so they also work for a descriptor that is already closed
@@ -38,9 +41,9 @@ typedef struct {
  *   by another file;
  * - the kernel descriptor can be any, also above FD_SETSIZE: there is no bitmap of
  *   FD_SETSIZE bits to overflow;
- * - FD_SET of more descriptors than fit makes them fail with EINVAL until FD_ZERO,
- *   and FD_SET of a negative descriptor makes them fail with EBADF until FD_CLR of it
- *   or FD_ZERO.
+ * - FD_SET of more than FD_SETSIZE descriptors makes them fail with EINVAL until
+ *   FD_ZERO, and FD_SET of a negative descriptor makes them fail with EBADF until
+ *   FD_CLR of it or FD_ZERO.
  * The sets must be changed only with these macros. Without the randomization
  * (FD_RANDOMIZATION=0), fd_set is the usual bitmap, and the descriptors that do
  * not fit in it are not added. */

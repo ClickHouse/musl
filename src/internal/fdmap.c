@@ -383,20 +383,19 @@ static long do_poll(long n, long a, long b, long c, long d, long e, int cp)
 	return r;
 }
 
-/* fd_set is a list of descriptors (see sys/select.h): a slot holds the descriptor plus
- * one, zero if it is empty, or one of the marks below. */
-#define SELECT_SLOTS (sizeof(fd_set) / sizeof(unsigned))
-#define SELECT_NEGATIVE 0xfffffffeu /* FD_SET of a negative descriptor */
-#define SELECT_TOO_MANY 0xffffffffu /* FD_SET of more descriptors than fit */
+/* fd_set is a list of descriptors (see sys/select.h): the first word is the number of
+ * descriptors, and the words after it are the descriptors plus one. */
+#define SELECT_NEGATIVE 0xfffffffeu /* a list entry: FD_SET of a negative descriptor */
+#define SELECT_TOO_MANY 0xffffffffu /* in place of the number: FD_SET of more than fit */
 
-static unsigned select_slot(const fd_set *set, size_t i)
+static unsigned select_word(const fd_set *set, size_t i)
 {
 	unsigned v;
 	memcpy(&v, (const char *)set + i * sizeof v, sizeof v);
 	return v;
 }
 
-static void select_set_slot(fd_set *set, size_t i, unsigned v)
+static void select_set_word(fd_set *set, size_t i, unsigned v)
 {
 	memcpy((char *)set + i * sizeof v, &v, sizeof v);
 }
@@ -406,72 +405,87 @@ static unsigned select_value(int fd)
 	return fd < 0 ? SELECT_NEGATIVE : fd + 1u;
 }
 
+/* The number of descriptors in the list, or -1 if the set is not usable. */
+static int select_count(const fd_set *set)
+{
+	unsigned n = select_word(set, 0);
+	return n <= FD_SETSIZE ? (int)n : -1;
+}
+
 void __musl_fd_set_add(fd_set *set, int fd)
 {
 	unsigned v = select_value(fd);
-	size_t i, empty = SELECT_SLOTS;
-	for (i = 0; i < SELECT_SLOTS; i++) {
-		unsigned x = select_slot(set, i);
-		if (x == v) return;
-		if (!x && empty == SELECT_SLOTS) empty = i;
-	}
-	if (empty == SELECT_SLOTS) {
+	int n = select_count(set), i;
+	if (n < 0) return;
+	for (i = 1; i <= n; i++)
+		if (select_word(set, i) == v) return;
+	if (n == FD_SETSIZE) {
 		/* The set is not usable until FD_ZERO: select fails with EINVAL. */
-		empty = SELECT_SLOTS - 1;
-		v = SELECT_TOO_MANY;
+		select_set_word(set, 0, SELECT_TOO_MANY);
+		return;
 	}
-	select_set_slot(set, empty, v);
+	select_set_word(set, n + 1, v);
+	select_set_word(set, 0, n + 1);
 }
 
 void __musl_fd_set_remove(fd_set *set, int fd)
 {
 	unsigned v = select_value(fd);
-	size_t i;
-	for (i = 0; i < SELECT_SLOTS; i++)
-		if (select_slot(set, i) == v) select_set_slot(set, i, 0);
+	int n = select_count(set), i;
+	for (i = 1; i <= n; i++) {
+		if (select_word(set, i) != v) continue;
+		select_set_word(set, i, select_word(set, n));
+		select_set_word(set, n, 0);
+		select_set_word(set, 0, n - 1);
+		return;
+	}
 }
 
 int __musl_fd_set_contains(const fd_set *set, int fd)
 {
 	unsigned v = select_value(fd);
-	size_t i;
-	for (i = 0; i < SELECT_SLOTS; i++)
-		if (select_slot(set, i) == v) return 1;
+	int n = select_count(set), i;
+	for (i = 1; i <= n; i++)
+		if (select_word(set, i) == v) return 1;
 	return 0;
+}
+
+/* The kernel descriptor of a list entry for select: -1 if the entry is not looked at,
+ * -2 if it is not an open descriptor. The number of descriptors given by the program is
+ * the largest program-visible descriptor plus one, which says nothing about the kernel
+ * ones, so all descriptors of the sets are used. Only a number up to 3 keeps its meaning
+ * (0, 1 and 2 are not translated): the descriptors that are not below it are ignored and
+ * left in the sets. */
+static int select_kernel(unsigned v, long nfds)
+{
+	int kfd;
+	if (!v || v - 1 > MASK31) return -2;
+	if (nfds <= 3 && v - 1 >= nfds) return -1;
+	kfd = __fdmap_kernel(v - 1);
+	return kfd < 0 ? -2 : kfd;
 }
 
 /* select and pselect. The lists of descriptors are translated to bitmaps of kernel
  * descriptors for the kernel, and the descriptors that are not ready are removed from the
  * lists afterwards. The descriptors are checked here, at the time of the call, like the
- * kernel checks them: one that is not open fails the call with EBADF.
- *
- * The number of descriptors given by the program is the largest program-visible
- * descriptor plus one, which says nothing about the kernel ones, so all descriptors of
- * the sets are used. Only a number up to 3 keeps its meaning (0, 1 and 2 are not
- * translated): the descriptors that are not below it are ignored and left in the sets. */
+ * kernel checks them: one that is not open fails the call with EBADF. */
 static long do_select(long n, long a, long b, long c, long d, long e, long f, int cp)
 {
 	enum { WORD_BITS = 8 * sizeof(long), LOCAL_WORDS = FD_SETSIZE / WORD_BITS };
 	fd_set *sets[3] = { (fd_set *)b, (fd_set *)c, (fd_set *)d };
-	int kfds[3][SELECT_SLOTS];
 	unsigned long local[3 * LOCAL_WORDS], *bits = local;
-	size_t words, size = 0, i;
-	int j, max = -1;
+	size_t words, size = 0;
+	int counts[3] = { 0, 0, 0 }, i, j, kfd, max = -1;
 	long r;
 
 	if (a < 0) return -EINVAL;
 	for (j = 0; j < 3; j++) {
-		for (i = 0; i < SELECT_SLOTS; i++) {
-			unsigned v = sets[j] ? select_slot(sets[j], i) : 0;
-			int kfd;
-			kfds[j][i] = -1;
-			if (!v) continue;
-			if (v == SELECT_TOO_MANY) return -EINVAL;
-			if (v - 1 > MASK31) return -EBADF;
-			if (a <= 3 && v - 1 >= a) continue;
-			kfd = __fdmap_kernel(v - 1);
-			if (kfd < 0) return -EBADF;
-			kfds[j][i] = kfd;
+		if (!sets[j]) continue;
+		counts[j] = select_count(sets[j]);
+		if (counts[j] < 0) return -EINVAL;
+		for (i = 1; i <= counts[j]; i++) {
+			kfd = select_kernel(select_word(sets[j], i), a);
+			if (kfd == -2) return -EBADF;
 			if (kfd > max) max = kfd;
 		}
 	}
@@ -487,20 +501,35 @@ static long do_select(long n, long a, long b, long c, long d, long e, long f, in
 	} else {
 		memset(local, 0, sizeof local);
 	}
-	for (j = 0; j < 3; j++)
-		for (i = 0; i < SELECT_SLOTS; i++)
-			if (kfds[j][i] >= 0)
-				bits[j * words + kfds[j][i] / WORD_BITS] |= 1UL << (kfds[j][i] % WORD_BITS);
+	r = 0;
+	for (j = 0; j < 3 && !r; j++) {
+		for (i = 1; i <= counts[j]; i++) {
+			kfd = select_kernel(select_word(sets[j], i), a);
+			/* Closed by another thread since the check above. */
+			if (kfd == -2 || kfd > max) r = -EBADF;
+			else if (kfd >= 0) bits[j * words + kfd / WORD_BITS] |= 1UL << (kfd % WORD_BITS);
+		}
+	}
 
-	r = raw(n, max + 1, sets[0] ? (long)bits : 0, sets[1] ? (long)(bits + words) : 0,
-	        sets[2] ? (long)(bits + 2 * words) : 0, e, f, cp);
+	if (!r) r = raw(n, max + 1, sets[0] ? (long)bits : 0, sets[1] ? (long)(bits + words) : 0,
+	                sets[2] ? (long)(bits + 2 * words) : 0, e, f, cp);
 
-	/* On an error the sets are not changed. */
-	if (r >= 0)
-		for (j = 0; j < 3; j++)
-			for (i = 0; i < SELECT_SLOTS; i++)
-				if (kfds[j][i] >= 0 && !(bits[j * words + kfds[j][i] / WORD_BITS] & (1UL << (kfds[j][i] % WORD_BITS))))
-					select_set_slot(sets[j], i, 0);
+	/* On an error the sets are not changed. Otherwise the descriptors that are ready, and
+	 * the ones that were not looked at, are kept in the lists. */
+	if (r >= 0) {
+		for (j = 0; j < 3; j++) {
+			int kept = 0;
+			for (i = 1; i <= counts[j]; i++) {
+				unsigned v = select_word(sets[j], i);
+				kfd = select_kernel(v, a);
+				if (kfd == -1 || (kfd >= 0 && kfd <= max
+				    && (bits[j * words + kfd / WORD_BITS] & (1UL << (kfd % WORD_BITS)))))
+					select_set_word(sets[j], ++kept, v);
+			}
+			for (i = kept + 1; i <= counts[j]; i++) select_set_word(sets[j], i, 0);
+			if (sets[j]) select_set_word(sets[j], 0, kept);
+		}
+	}
 
 	if (size) __syscall_raw(SYS_munmap, bits, size);
 	return r;
