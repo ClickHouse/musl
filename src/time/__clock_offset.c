@@ -128,7 +128,10 @@ int __clock_offset_of_timerfd(int fd, long long *off)
 	if (fd < 0) return -EBADF;
 	format_uint(path + strlen(path), fd);
 	int r = for_each_line(path, timerfd_line, &c);
-	if (r == -ENOENT) return -EBADF;
+	/* ENOENT for an open descriptor: no /proc, or a kernel without
+	 * /proc/thread-self. The error propagates rather than arming the
+	 * timer at a wrong time. */
+	if (r == -ENOENT && __syscall(SYS_fcntl, fd, F_GETFD) < 0) return -EBADF;
 	if (r < 0) return r;
 	/* No clockid: not a timerfd. */
 	if (r == 0) return -EINVAL;
