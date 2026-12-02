@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include "syscall.h"
+#include "clock_offset.h"
 
 #define IS32BIT(x) !((x)+0x80000000ULL>>32)
 #define NS_SPECIAL(ns) ((ns)==UTIME_NOW || (ns)==UTIME_OMIT)
@@ -12,6 +13,17 @@ int utimensat(int fd, const char *path, const struct timespec times[2], int flag
 	int r;
 	if (times && times[0].tv_nsec==UTIME_NOW && times[1].tv_nsec==UTIME_NOW)
 		times = 0;
+	struct timespec unshifted[2];
+	if (times && __clock_realtime_offset) {
+		int i;
+		for (i=0; i<2; i++) {
+			unshifted[i] = times[i];
+			if (!NS_SPECIAL(times[i].tv_nsec))
+				unshifted[i].tv_sec = __clock_shift_sec(
+					times[i].tv_sec, -__clock_realtime_offset);
+		}
+		times = unshifted;
+	}
 #ifdef SYS_utimensat_time64
 	r = -ENOSYS;
 	time_t s0=0, s1=0;

@@ -1,6 +1,7 @@
 #include <sys/timerfd.h>
 #include <errno.h>
 #include "syscall.h"
+#include "clock_offset.h"
 
 #define IS32BIT(x) !((x)+0x80000000ULL>>32)
 
@@ -11,6 +12,16 @@ int timerfd_create(int clockid, int flags)
 
 int timerfd_settime(int fd, int flags, const struct itimerspec *new, struct itimerspec *old)
 {
+	struct itimerspec unshifted;
+	if ((flags & TFD_TIMER_ABSTIME) && (__clock_realtime_offset || __clock_monotonic_offset)
+	    && (new->it_value.tv_sec || new->it_value.tv_nsec)) {
+		long long off;
+		int e = __clock_offset_of_timerfd(fd, &off);
+		if (e) return __syscall_ret(e);
+		unshifted = *new;
+		unshifted.it_value = __clock_unshift_deadline(new->it_value, off);
+		new = &unshifted;
+	}
 #ifdef SYS_timerfd_settime64
 	time_t is = new->it_interval.tv_sec, vs = new->it_value.tv_sec;
 	long ins = new->it_interval.tv_nsec, vns = new->it_value.tv_nsec;

@@ -7,6 +7,7 @@
 #include "syscall.h"
 #include "atomic.h"
 #include "libc.h"
+#include "clock_offset.h"
 
 static void dummy(void) {}
 weak_alias(dummy, _init);
@@ -56,6 +57,8 @@ void __init_libc(char **envp, char *pn)
 
 	__init_tls(aux);
 	__init_ssp((void *)aux[AT_RANDOM]);
+	__init_clock_offset(aux[AT_UID]!=aux[AT_EUID] || aux[AT_GID]!=aux[AT_EGID]
+		|| aux[AT_SECURE]);
 
 	if (aux[AT_UID]==aux[AT_EUID] && aux[AT_GID]==aux[AT_EGID]
 		&& !aux[AT_SECURE]) {
