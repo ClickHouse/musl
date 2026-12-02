@@ -4,15 +4,29 @@
 #include <syscall.h>
 #include <sys/sysmacros.h>
 #include <errno.h>
+#include "clock_offset.h"
 
 int statx(int dirfd, const char *restrict path, int flags, unsigned mask, struct statx *restrict stx)
 {
 	int ret = __syscall(SYS_statx, dirfd, path, flags, mask, stx);
 
+	if (!ret && __clock_realtime_offset) {
+		long long off = __clock_realtime_offset;
+		if (stx->stx_mask & STATX_ATIME)
+			stx->stx_atime.tv_sec = __clock_shift_sec(stx->stx_atime.tv_sec, off);
+		if (stx->stx_mask & STATX_MTIME)
+			stx->stx_mtime.tv_sec = __clock_shift_sec(stx->stx_mtime.tv_sec, off);
+		if (stx->stx_mask & STATX_CTIME)
+			stx->stx_ctime.tv_sec = __clock_shift_sec(stx->stx_ctime.tv_sec, off);
+		if (stx->stx_mask & STATX_BTIME)
+			stx->stx_btime.tv_sec = __clock_shift_sec(stx->stx_btime.tv_sec, off);
+	}
+
 #ifndef SYS_fstatat
 	return __syscall_ret(ret);
 #endif
 
+	/* The fallback below gets the times from fstatat, already shifted. */
 	if (ret != -ENOSYS) return __syscall_ret(ret);
 
 	struct stat st;

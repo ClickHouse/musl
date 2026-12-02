@@ -4,6 +4,7 @@
 #include "futex.h"
 #include "syscall.h"
 #include "pthread_impl.h"
+#include "clock_offset.h"
 
 #define IS32BIT(x) !((x)+0x80000000ULL>>32)
 #define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
@@ -40,7 +41,11 @@ int __timedwait_cp(volatile int *addr, int val,
 	if (at) {
 		if (at->tv_nsec >= 1000000000UL) return EINVAL;
 		if (__clock_gettime(clk, &to)) return EINVAL;
-		to.tv_sec = at->tv_sec - to.tv_sec;
+		/* With a clock offset the clock can read before the epoch, and
+		 * then the time left until a deadline in the far future is too
+		 * large to represent. */
+		to.tv_sec = __clock_shift_sec(at->tv_sec, -to.tv_sec);
+		if (to.tv_sec < 0) return ETIMEDOUT;
 		if ((to.tv_nsec = at->tv_nsec - to.tv_nsec) < 0) {
 			to.tv_sec--;
 			to.tv_nsec += 1000000000;

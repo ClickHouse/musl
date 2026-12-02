@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include "syscall.h"
+#include "clock_offset.h"
 
 #ifdef VDSO_CGT_SYM
 /* Not checked by CFI: the target is in the vDSO, and its address is
@@ -13,7 +14,7 @@ static int vdso_clock_gettime(void *f, clockid_t clk, struct timespec *ts)
 }
 #endif
 
-int __clock_gettime(clockid_t clk, struct timespec *ts)
+static int clock_gettime_kernel(clockid_t clk, struct timespec *ts)
 {
 	int r;
 
@@ -63,6 +64,13 @@ int __clock_gettime(clockid_t clk, struct timespec *ts)
 #endif
 	return __syscall_ret(r);
 #endif
+}
+
+int __clock_gettime(clockid_t clk, struct timespec *ts)
+{
+	int r = clock_gettime_kernel(clk, ts);
+	if (!r) ts->tv_sec += __clock_offset(clk);
+	return r;
 }
 
 weak_alias(__clock_gettime, clock_gettime);
