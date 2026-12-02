@@ -119,7 +119,11 @@ static int timerfd_line(const char *line, void *p)
 
 int __clock_offset_of_timerfd(int fd, long long *off)
 {
-	char path[48] = "/proc/self/fdinfo/";
+	/* Not /proc/self: that is the thread group leader, whose file table
+	 * is not the one of the calling thread after unshare(CLONE_FILES),
+	 * and is gone once the main thread has called pthread_exit.
+	 * /proc/thread-self requires Linux 3.17. */
+	char path[48] = "/proc/thread-self/fdinfo/";
 	struct timerfd_ctx c;
 	if (fd < 0) return -EBADF;
 	format_uint(path + strlen(path), fd);
