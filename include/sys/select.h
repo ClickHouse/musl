@@ -44,6 +44,8 @@ typedef struct {
  * - FD_SET of more than FD_SETSIZE descriptors makes them fail with EINVAL until
  *   FD_ZERO, and FD_SET of a negative descriptor makes them fail with EBADF until
  *   FD_CLR of it or FD_ZERO.
+ * The number of descriptors given to select is a bound for the descriptors of the
+ * program, as usual: it must be larger than the largest of them.
  * The sets must be changed only with these macros. Without the randomization
  * (FD_RANDOMIZATION=0), fd_set is the usual bitmap, and the descriptors that do
  * not fit in it are not added. */

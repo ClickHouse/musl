@@ -291,6 +291,11 @@ static long do_close(long a, int cp)
 		if (generation(kfd) != g) return -EBADF;
 		return raw(SYS_close, kfd, 0, 0, 0, 0, 0, cp);
 	}
+	/* close is a cancellation point, and a thread that is cancelled in the syscall leaves
+	 * the descriptor open: its generation must not have changed then, or nothing could
+	 * close it anymore. So a pending cancellation is acted upon here, before anything is
+	 * changed, and the syscall itself is not a cancellation point. */
+	if (cp) __testcancel();
 	/* Only one of concurrent closes of the same descriptor reaches the kernel: the others
 	 * would close an unrelated descriptor that reused the number. The descriptor is invalid
 	 * from here, but still open in the kernel until the syscall: the entry is marked for
@@ -300,7 +305,7 @@ static long do_close(long a, int cp)
 	cur = __atomic_load_n(entry, __ATOMIC_RELAXED);
 	do if ((cur & GEN_MASK) != g) return -EBADF;
 	while (!__atomic_compare_exchange_n(entry, &cur, closing, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-	r = raw(SYS_close, kfd, 0, 0, 0, 0, 0, cp);
+	r = __syscall_raw(SYS_close, kfd);
 	/* Unless the entry has changed again: the number was reused, and the mark is not of this close. */
 	__atomic_compare_exchange_n(entry, &closing, (g + 1) & GEN_MASK, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 	return r;
@@ -354,12 +359,29 @@ static long new_fd_pair(long r, int *fds)
 	return 0;
 }
 
+/* The descriptors of poll are translated in place in the array of the program. If the
+ * thread is cancelled in the syscall, the array gets the descriptors of the program back. */
+struct poll_cleanup {
+	struct pollfd *fds;
+	size_t nfds;
+	struct saved *saved;
+};
+
+static void poll_cancelled(void *p)
+{
+	struct poll_cleanup *pc = p;
+	size_t i;
+	for (i = 0; i < pc->nfds; i++) pc->fds[i].fd = pc->saved->fds[i];
+	saved_free(pc->saved);
+}
+
 static long do_poll(long n, long a, long b, long c, long d, long e, int cp)
 {
 	struct pollfd *fds = (struct pollfd *)a;
 	size_t nfds = b, i, invalid = 0;
 	struct timespec zero = {0};
 	struct saved s;
+	struct poll_cleanup pc = { fds, nfds, &s };
 	long r = saved_init(&s, nfds);
 	if (r) return r;
 	for (i = 0; i < nfds; i++) {
@@ -373,7 +395,9 @@ static long do_poll(long n, long a, long b, long c, long d, long e, int cp)
 	}
 	/* The kernel returns immediately when some descriptor is not open. */
 	if (invalid) c = n == SYS_ppoll ? (long)&zero : 0;
+	pthread_cleanup_push(poll_cancelled, &pc);
 	r = raw(n, a, b, c, d, e, 0, cp);
+	pthread_cleanup_pop(0);
 	for (i = 0; i < nfds; i++) {
 		if (s.fds[i] >= 3 && fds[i].fd < 0) fds[i].revents = POLLNVAL;
 		fds[i].fd = s.fds[i];
@@ -452,17 +476,27 @@ int __musl_fd_set_contains(const fd_set *set, int fd)
 
 /* The kernel descriptor of a list entry for select: -1 if the entry is not looked at,
  * -2 if it is not an open descriptor. The number of descriptors given by the program is
- * the largest program-visible descriptor plus one, which says nothing about the kernel
- * ones, so all descriptors of the sets are used. Only a number up to 3 keeps its meaning
- * (0, 1 and 2 are not translated): the descriptors that are not below it are ignored and
- * left in the sets. */
+ * a bound for its descriptors, as usual: the ones that are not below it are not looked
+ * at, and are not in the result. It says nothing about the kernel descriptors. */
 static int select_kernel(unsigned v, long nfds)
 {
 	int kfd;
 	if (!v || v - 1 > MASK31) return -2;
-	if (nfds <= 3 && v - 1 >= nfds) return -1;
+	if (v - 1 >= nfds) return -1;
 	kfd = __fdmap_kernel(v - 1);
 	return kfd < 0 ? -2 : kfd;
+}
+
+/* If the thread is cancelled in select, the bitmaps are released. */
+struct select_cleanup {
+	unsigned long *bits;
+	size_t size;
+};
+
+static void select_cancelled(void *p)
+{
+	struct select_cleanup *sc = p;
+	if (sc->size) __syscall_raw(SYS_munmap, sc->bits, sc->size);
 }
 
 /* select and pselect. The lists of descriptors are translated to bitmaps of kernel
@@ -511,19 +545,24 @@ static long do_select(long n, long a, long b, long c, long d, long e, long f, in
 		}
 	}
 
-	if (!r) r = raw(n, max + 1, sets[0] ? (long)bits : 0, sets[1] ? (long)(bits + words) : 0,
-	                sets[2] ? (long)(bits + 2 * words) : 0, e, f, cp);
+	if (!r) {
+		struct select_cleanup sc = { bits, size };
+		pthread_cleanup_push(select_cancelled, &sc);
+		r = raw(n, max + 1, sets[0] ? (long)bits : 0, sets[1] ? (long)(bits + words) : 0,
+		        sets[2] ? (long)(bits + 2 * words) : 0, e, f, cp);
+		pthread_cleanup_pop(0);
+	}
 
-	/* On an error the sets are not changed. Otherwise the descriptors that are ready, and
-	 * the ones that were not looked at, are kept in the lists. */
+	/* On an error the sets are not changed. Otherwise the descriptors that are ready are
+	 * kept in the lists. */
 	if (r >= 0) {
 		for (j = 0; j < 3; j++) {
 			int kept = 0;
 			for (i = 1; i <= counts[j]; i++) {
 				unsigned v = select_word(sets[j], i);
 				kfd = select_kernel(v, a);
-				if (kfd == -1 || (kfd >= 0 && kfd <= max
-				    && (bits[j * words + kfd / WORD_BITS] & (1UL << (kfd % WORD_BITS)))))
+				if (kfd >= 0 && kfd <= max
+				    && (bits[j * words + kfd / WORD_BITS] & (1UL << (kfd % WORD_BITS))))
 					select_set_word(sets[j], ++kept, v);
 			}
 			for (i = kept + 1; i <= counts[j]; i++) select_set_word(sets[j], i, 0);
@@ -611,12 +650,32 @@ static long msgs_count_fds(long n, long b, size_t count)
 	return total;
 }
 
+/* The descriptors in SCM_RIGHTS are translated in place in the messages given to the
+ * syscall, and are put back after it, also if the thread is cancelled in it. (sendmsg
+ * gives a copy of the control messages of the program; a direct syscall gives them.) */
+struct sendmsg_cleanup {
+	long n, msgs;
+	size_t count;
+	struct cmsg_cursor *cur;
+	struct saved *saved;
+};
+
+static void sendmsg_restore(void *p)
+{
+	struct sendmsg_cleanup *sc = p;
+	sc->cur->limit = sc->cur->pos;
+	sc->cur->pos = 0;
+	msgs_for_each(sc->n, sc->msgs, sc->count, cmsg_restore, sc->cur);
+	saved_free(sc->saved);
+}
+
 /* sendmsg and sendmmsg: the descriptors in SCM_RIGHTS are translated in place. */
 static long do_sendmsg(long n, long a, long b, long c, long d, int cp)
 {
 	size_t total;
 	struct saved s;
 	struct cmsg_cursor cur;
+	struct sendmsg_cleanup sc = { n, b, c, &cur, &s };
 	long r;
 	ARG(a);
 	total = msgs_count_fds(n, b, c);
@@ -625,12 +684,13 @@ static long do_sendmsg(long n, long a, long b, long c, long d, int cp)
 	cur.save = s.fds;
 	cur.pos = 0;
 	r = msgs_for_each(n, b, c, cmsg_translate, &cur);
-	if (!r) r = raw(n, a, b, c, d, 0, 0, cp);
+	if (!r) {
+		pthread_cleanup_push(sendmsg_restore, &sc);
+		r = raw(n, a, b, c, d, 0, 0, cp);
+		pthread_cleanup_pop(0);
+	}
 	/* On a failure, translate_array has restored the array it failed on. */
-	cur.limit = cur.pos;
-	cur.pos = 0;
-	msgs_for_each(n, b, c, cmsg_restore, &cur);
-	saved_free(&s);
+	sendmsg_restore(&sc);
 	return r;
 }
 
