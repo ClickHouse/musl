@@ -4,11 +4,6 @@
 #include <errno.h>
 #include <limits.h>
 
-static char *internal_buf;
-static size_t internal_bufsize;
-
-#define SENTINEL (char *)&internal_buf
-
 FILE *setmntent(const char *name, const char *mode)
 {
 	return fopen(name, mode);
@@ -58,19 +53,14 @@ static char *unescape_ent(char *beg)
 
 struct mntent *getmntent_r(FILE *f, struct mntent *mnt, char *linebuf, int buflen)
 {
-	int n[8], use_internal = (linebuf == SENTINEL);
+	int n[8];
 	size_t len, i;
 
 	mnt->mnt_freq = 0;
 	mnt->mnt_passno = 0;
 
 again:	do {
-		if (use_internal) {
-			getline(&internal_buf, &internal_bufsize, f);
-			linebuf = internal_buf;
-		} else {
-			fgets(linebuf, buflen, f);
-		}
+		fgets(linebuf, buflen, f);
 		if (feof(f) || ferror(f)) return 0;
 		if (!strchr(linebuf, '\n')) {
 			fscanf(f, "%*[^\n]%*[\n]");
@@ -97,12 +87,6 @@ again:	do {
 	mnt->mnt_opts = unescape_ent(linebuf+n[6]);
 
 	return mnt;
-}
-
-struct mntent *getmntent(FILE *f)
-{
-	static struct mntent mnt;
-	return getmntent_r(f, &mnt, SENTINEL, 0);
 }
 
 int addmntent(FILE *f, const struct mntent *mnt)

@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include "pthread_impl.h"
 #include "libc.h"
+#include "locale_impl.h"
 #include "atomic.h"
 #include "syscall.h"
 #include "rseq.h"
@@ -22,7 +23,7 @@ int __init_tp(void *p)
 	if (!r) libc.can_do_threads = 1;
 	td->detach_state = DT_JOINABLE;
 	td->tid = __syscall(SYS_set_tid_address, &__thread_list_lock);
-	td->locale = &libc.global_locale;
+	td->locale = C_LOCALE;
 	td->robust_list.head = &td->robust_list.head;
 	td->sysinfo = __sysinfo;
 	td->next = td->prev = td;

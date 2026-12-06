@@ -1,10 +1,21 @@
 #include <pty.h>
-#include <utmp.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <pthread.h>
+
+static int login_tty(int fd)
+{
+	setsid();
+	if (ioctl(fd, TIOCSCTTY, (char *)0)) return -1;
+	dup2(fd, 0);
+	dup2(fd, 1);
+	dup2(fd, 2);
+	if (fd>2) close(fd);
+	return 0;
+}
 
 int forkpty(int *pm, char *name, const struct termios *tio, const struct winsize *ws)
 {

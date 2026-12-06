@@ -3,6 +3,11 @@
 
 #include "../../include/stdlib.h"
 
+/* The program does not get wctomb, but stdio and iconv use it. Inside libc
+ * its name stands for this hidden function. */
+#define wctomb __wctomb
+hidden int __wctomb(char *, wchar_t);
+
 hidden int __putenv(char *, size_t, char *);
 hidden void __env_rm_add(char *, char *);
 hidden int __mkostemps(char *, int, int);

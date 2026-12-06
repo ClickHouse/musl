@@ -6,33 +6,25 @@
 #include "libc.h"
 #include "pthread_impl.h"
 
-#define LOCALE_NAME_MAX 23
+/* Locales are not supported: the locale is always "C", and setlocale, newlocale,
+ * uselocale, duplocale and freelocale do nothing. Locale definitions are never
+ * loaded, and messages are never translated.
+ *
+ * What is left of the locale objects is an internal switch between the two
+ * encodings that the multibyte conversion functions implement: the byte-oriented
+ * one of the "C" locale, which every thread uses, and UTF-8, which iconv selects
+ * for the duration of a conversion. */
 
 struct __locale_map {
-	const void *map;
-	size_t map_size;
-	char name[LOCALE_NAME_MAX+1];
-	const struct __locale_map *next;
+	char utf8;
 };
-
-extern hidden volatile int __locale_lock[1];
 
 extern hidden const struct __locale_map __c_dot_utf8;
 extern hidden const struct __locale_struct __c_locale;
 extern hidden const struct __locale_struct __c_dot_utf8_locale;
 
-hidden const struct __locale_map *__get_locale(int, const char *);
-hidden const char *__mo_lookup(const void *, size_t, const char *);
-hidden const char *__lctrans(const char *, const struct __locale_map *);
-hidden const char *__lctrans_cur(const char *);
-hidden const char *__lctrans_impl(const char *, const struct __locale_map *);
-hidden int __loc_is_allocated(locale_t);
-hidden char *__gettextdomain(void);
-
-#define LOC_MAP_FAILED ((const struct __locale_map *)-1)
-
-#define LCTRANS(msg, lc, loc) __lctrans(msg, (loc)->cat[(lc)])
-#define LCTRANS_CUR(msg) __lctrans_cur(msg)
+#define LCTRANS(msg, lc, loc) (msg)
+#define LCTRANS_CUR(msg) (msg)
 
 #define C_LOCALE ((locale_t)&__c_locale)
 #define UTF8_LOCALE ((locale_t)&__c_dot_utf8_locale)

@@ -37,10 +37,3 @@ oom:
 	free(r);
 	return -1;
 }
-
-int putenv(char *s)
-{
-	size_t l = __strchrnul(s, '=') - s;
-	if (!l || !s[l]) return unsetenv(s);
-	return __putenv(s, l, 0);
-}
