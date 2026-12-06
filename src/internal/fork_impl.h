@@ -2,7 +2,6 @@
 
 extern hidden volatile int *const __at_quick_exit_lockptr;
 extern hidden volatile int *const __atexit_lockptr;
-extern hidden volatile int *const __random_lockptr;
 extern hidden volatile int *const __sem_open_lockptr;
 extern hidden volatile int *const __stdio_ofl_lockptr;
 extern hidden volatile int *const __syslog_lockptr;

@@ -9,7 +9,6 @@ static volatile int *const dummy_lockptr = 0;
 
 weak_alias(dummy_lockptr, __at_quick_exit_lockptr);
 weak_alias(dummy_lockptr, __atexit_lockptr);
-weak_alias(dummy_lockptr, __random_lockptr);
 weak_alias(dummy_lockptr, __sem_open_lockptr);
 weak_alias(dummy_lockptr, __stdio_ofl_lockptr);
 weak_alias(dummy_lockptr, __syslog_lockptr);
@@ -21,7 +20,6 @@ weak_alias(dummy_lockptr, __vmlock_lockptr);
 static volatile int *const *const atfork_locks[] = {
 	&__at_quick_exit_lockptr,
 	&__atexit_lockptr,
-	&__random_lockptr,
 	&__sem_open_lockptr,
 	&__stdio_ofl_lockptr,
 	&__syslog_lockptr,

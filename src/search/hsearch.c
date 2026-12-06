@@ -21,8 +21,6 @@ struct __tab {
 	size_t used;
 };
 
-static struct hsearch_data htab;
-
 static int __hcreate_r(size_t, struct hsearch_data *);
 static void __hdestroy_r(struct hsearch_data *);
 static int __hsearch_r(ENTRY, ACTION, ENTRY **, struct hsearch_data *);
@@ -69,16 +67,6 @@ static int resize(size_t nel, struct hsearch_data *htab)
 	return 1;
 }
 
-int hcreate(size_t nel)
-{
-	return __hcreate_r(nel, &htab);
-}
-
-void hdestroy(void)
-{
-	__hdestroy_r(&htab);
-}
-
 static ENTRY *lookup(char *key, size_t hash, struct hsearch_data *htab)
 {
 	size_t i, j;
@@ -89,14 +77,6 @@ static ENTRY *lookup(char *key, size_t hash, struct hsearch_data *htab)
 		if (!e->key || strcmp(e->key, key) == 0)
 			break;
 	}
-	return e;
-}
-
-ENTRY *hsearch(ENTRY item, ACTION action)
-{
-	ENTRY *e;
-
-	__hsearch_r(item, action, &e, &htab);
 	return e;
 }
 
