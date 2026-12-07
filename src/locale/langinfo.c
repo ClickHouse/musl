@@ -32,11 +32,13 @@ char *__nl_langinfo_l(nl_item item, locale_t loc)
 	int idx = item & 65535;
 	const char *str;
 
-	if (item == CODESET) return loc->cat[LC_CTYPE] ? "UTF-8" : "ASCII";
+	/* Locales are not supported: the answer is that of the "C" locale,
+	 * whatever the locale argument is. */
+	if (item == CODESET) return "ASCII";
 
 	/* _NL_LOCALE_NAME extension */
 	if (idx == 65535 && cat < LC_ALL)
-		return loc->cat[cat] ? (char *)loc->cat[cat]->name : "C";
+		return "C";
 	
 	switch (cat) {
 	case LC_NUMERIC:
@@ -60,14 +62,7 @@ char *__nl_langinfo_l(nl_item item, locale_t loc)
 	}
 
 	for (; idx; idx--, str++) for (; *str; str++);
-	if (cat != LC_NUMERIC && *str) str = LCTRANS(str, cat, loc);
 	return (char *)str;
 }
 
-char *__nl_langinfo(nl_item item)
-{
-	return __nl_langinfo_l(item, CURRENT_LOCALE);
-}
-
-weak_alias(__nl_langinfo, nl_langinfo);
 weak_alias(__nl_langinfo_l, nl_langinfo_l);

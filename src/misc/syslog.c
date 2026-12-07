@@ -21,15 +21,6 @@ static int log_mask = 0xff;
 static int log_fd = -1;
 volatile int *const __syslog_lockptr = lock;
 
-int setlogmask(int maskpri)
-{
-	LOCK(lock);
-	int ret = log_mask;
-	if (maskpri) log_mask = maskpri;
-	UNLOCK(lock);
-	return ret;
-}
-
 static const struct {
 	short sun_family;
 	char sun_path[9];

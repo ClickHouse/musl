@@ -7,4 +7,3 @@ static int __pthread_equal(pthread_t a, pthread_t b)
 }
 
 weak_alias(__pthread_equal, pthread_equal);
-weak_alias(__pthread_equal, thrd_equal);

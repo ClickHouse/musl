@@ -1,14 +1,11 @@
 #include "pwf.h"
 
+/* getspent is removed. */
+
 void setspent()
 {
 }
 
 void endspent()
 {
-}
-
-struct spwd *getspent()
-{
-	return 0;
 }

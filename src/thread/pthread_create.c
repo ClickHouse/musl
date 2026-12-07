@@ -2,6 +2,7 @@
 #include "pthread_impl.h"
 #include "stdio_impl.h"
 #include "libc.h"
+#include "locale_impl.h"
 #include "lock.h"
 #include "rseq.h"
 #include <sys/mman.h>
@@ -334,7 +335,7 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
 	new->guard_size = guard;
 	new->self = new;
 	new->tsd = (void *)tsd;
-	new->locale = &libc.global_locale;
+	new->locale = C_LOCALE;
 	if (attr._a_detach) {
 		new->detach_state = DT_DETACHED;
 	} else {

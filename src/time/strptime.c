@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 #include "time_impl.h"
+#include "locale_impl.h"
 
 char *strptime(const char *restrict s, const char *restrict f, struct tm *restrict tm)
 {
@@ -43,7 +44,7 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			range = 12;
 			goto symbolic_range;
 		case 'c':
-			s = strptime(s, nl_langinfo(D_T_FMT), tm);
+			s = strptime(s, __nl_langinfo_l(D_T_FMT, C_LOCALE), tm);
 			if (!s) return 0;
 			break;
 		case 'C':
@@ -107,14 +108,14 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			for (; *s && isspace(*s); s++);
 			break;
 		case 'p':
-			ex = nl_langinfo(AM_STR);
+			ex = __nl_langinfo_l(AM_STR, C_LOCALE);
 			len = strlen(ex);
 			if (!strncasecmp(s, ex, len)) {
 				tm->tm_hour %= 12;
 				s += len;
 				break;
 			}
-			ex = nl_langinfo(PM_STR);
+			ex = __nl_langinfo_l(PM_STR, C_LOCALE);
 			len = strlen(ex);
 			if (!strncasecmp(s, ex, len)) {
 				tm->tm_hour %= 12;
@@ -124,7 +125,7 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			}
 			return 0;
 		case 'r':
-			s = strptime(s, nl_langinfo(T_FMT_AMPM), tm);
+			s = strptime(s, __nl_langinfo_l(T_FMT_AMPM, C_LOCALE), tm);
 			if (!s) return 0;
 			break;
 		case 'R':
@@ -179,11 +180,11 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			range = 7;
 			goto numeric_range;
 		case 'x':
-			s = strptime(s, nl_langinfo(D_FMT), tm);
+			s = strptime(s, __nl_langinfo_l(D_FMT, C_LOCALE), tm);
 			if (!s) return 0;
 			break;
 		case 'X':
-			s = strptime(s, nl_langinfo(T_FMT), tm);
+			s = strptime(s, __nl_langinfo_l(T_FMT, C_LOCALE), tm);
 			if (!s) return 0;
 			break;
 		case 'y':
@@ -240,7 +241,7 @@ char *strptime(const char *restrict s, const char *restrict f, struct tm *restri
 			goto update;
 		symbolic_range:
 			for (i=2*range-1; i>=0; i--) {
-				ex = nl_langinfo(min+i);
+				ex = __nl_langinfo_l(min+i, C_LOCALE);
 				len = strlen(ex);
 				if (strncasecmp(s, ex, len)) continue;
 				s += len;
