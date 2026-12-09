@@ -37,6 +37,8 @@ struct pthread {
 	volatile int detach_state;
 	volatile int cancel;
 	volatile unsigned char canceldisable, cancelasync;
+	/* Set in the child of vfork or posix_spawn, which shares the memory with the parent (see fdmap.c). */
+	volatile unsigned char fdmap_vfork_child;
 	unsigned char tsd_used:1;
 	unsigned char dlerror_flag:1;
 	unsigned char *map_base;
@@ -64,6 +66,9 @@ struct pthread {
 	 * fits at any struct alignment. */
 	int rseq_state;
 	unsigned char rseq_area_buf[127];
+	/* The generations of the kernel descriptors for this thread, if it does not use the
+	 * table of descriptors of the process (see fdmap.c). */
+	volatile unsigned short *fdmap_generations;
 
 	/* Part 3 -- the positions of these fields relative to
 	 * the end of the structure is external and internal ABI. */
