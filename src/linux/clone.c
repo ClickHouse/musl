@@ -47,8 +47,12 @@ int clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 	 * thread structure. In this case, the best we can do is assume the
 	 * caller is content with an extremely restrictive execution context
 	 * like the one vfork() would provide. */
-	if (flags & CLONE_VM) return __syscall_ret(
-		__clone(func, stack, flags, arg, ptid, tls, ctid));
+	if (flags & CLONE_VM) {
+		int ret = __clone(func, stack, flags, arg, ptid, tls, ctid);
+		/* The kernel stores the descriptor of CLONE_PIDFD, see fdmap.c. */
+		if (ret > 0 && (flags & CLONE_PIDFD)) *ptid = __fdmap_new_fd(*ptid);
+		return __syscall_ret(ret);
+	}
 
 	__block_all_sigs(&csa.sigmask);
 	LOCK(__abort_lock);

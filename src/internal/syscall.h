@@ -44,6 +44,11 @@ hidden long __syscall_ret(unsigned long),
 /* Syscalls with file descriptors translated, see fdmap.h. */
 #include "fdmap.h"
 
+/* Syscalls with kernel file descriptors. */
+#define __syscall_raw(...) __SYSCALL_DISP(__syscall,__VA_ARGS__)
+
+#if FD_RANDOMIZATION
+
 #define __fdmap_sc0(n) (__fdmap_kind(n) ? __fdmap_syscall(n,0,0,0,0,0,0,0) : __syscall0(n))
 #define __fdmap_sc1(n,a) (__fdmap_kind(n) ? __fdmap_syscall(n,__scc(a),0,0,0,0,0,0) : __syscall1(n,a))
 #define __fdmap_sc2(n,a,b) (__fdmap_kind(n) ? __fdmap_syscall(n,__scc(a),__scc(b),0,0,0,0,0) : __syscall2(n,a,b))
@@ -52,10 +57,14 @@ hidden long __syscall_ret(unsigned long),
 #define __fdmap_sc5(n,a,b,c,d,e) (__fdmap_kind(n) ? __fdmap_syscall(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),0,0) : __syscall5(n,a,b,c,d,e))
 #define __fdmap_sc6(n,a,b,c,d,e,f) (__fdmap_kind(n) ? __fdmap_syscall(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f),0) : __syscall6(n,a,b,c,d,e,f))
 
-/* Syscalls with kernel file descriptors. */
-#define __syscall_raw(...) __SYSCALL_DISP(__syscall,__VA_ARGS__)
-
 #define __syscall(...) __SYSCALL_DISP(__fdmap_sc,__VA_ARGS__)
+#else
+#define __fdmap_sc2(n,a,b) __syscall2(n,a,b)
+#define __fdmap_sc3(n,a,b,c) __syscall3(n,a,b,c)
+#define __fdmap_sc4(n,a,b,c,d) __syscall4(n,a,b,c,d)
+
+#define __syscall(...) __syscall_raw(__VA_ARGS__)
+#endif
 #define syscall(...) __syscall_ret(__syscall(__VA_ARGS__))
 
 #define socketcall(nm,a,b,c,d,e,f) __syscall_ret(__socketcall(nm,a,b,c,d,e,f))

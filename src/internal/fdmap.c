@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 #include <sys/mman.h>
@@ -63,6 +64,7 @@
 #define FDMAP_IORING_REGISTER_RING_FDS 20
 #define FDMAP_IORING_RSRC_REGISTER_SPARSE (1u << 0)
 #define FDMAP_P_PIDFD 3
+#define FDMAP_RESOLVE_IN_ROOT 0x10
 #define FDMAP_CLOSE_RANGE_UNSHARE (1u << 1)
 #define FDMAP_CLOSE_RANGE_CLOEXEC (1u << 2)
 #define FDMAP_CLONE_FILES 0x400
@@ -212,34 +214,62 @@ static int at_arg(long *fd, long path)
 #define ARG(x) do { int _r = arg(&(x)); if (_r) return _r; } while (0)
 #define AT_ARG(x, p) do { int _r = at_arg(&(x), (p)); if (_r) return _r; } while (0)
 
-/* Storage for the original values of descriptors that are translated in place in the
- * caller's memory and restored after the syscall. Large arrays go to an anonymous mapping:
- * the translation must work in signal handlers and must not depend on malloc. */
+/* Scratch storage for n elements of the given size: translated copies of arrays of the
+ * caller, or the original values of descriptors that are translated in place. Large arrays
+ * go to an anonymous mapping: the translation must work in signal handlers and must not
+ * depend on malloc. */
 struct saved {
-	int *fds;
+	void *p;
 	size_t size;
-	int local[128];
+	long local[64];
 };
 
-static int saved_init(struct saved *s, size_t n)
+static int saved_init(struct saved *s, size_t n, size_t elem)
 {
-	s->fds = s->local;
+	long p;
+	s->p = s->local;
 	s->size = 0;
-	if (n <= sizeof s->local / sizeof s->local[0]) return 0;
-	long p = __syscall_raw(SYS_mmap, 0, n * sizeof(int), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+	if (n <= sizeof s->local / elem) return 0;
+	if (n > PTRDIFF_MAX / elem) return -ENOMEM;
+	p = __syscall_raw(SYS_mmap, 0, n * elem, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
 	if ((unsigned long)p > -4096UL) return p;
-	s->fds = (int *)p;
-	s->size = n * sizeof(int);
+	s->p = (void *)p;
+	s->size = n * elem;
 	return 0;
 }
 
 static void saved_free(struct saved *s)
 {
-	if (s->size) __syscall_raw(SYS_munmap, s->fds, s->size);
+	if (s->size) __syscall_raw(SYS_munmap, s->p, s->size);
+}
+
+static void saved_cancelled(void *s)
+{
+	saved_free(s);
+}
+
+/* A translated copy of n descriptors at fds in the storage s, which the caller frees.
+ * Negative descriptors (sparse entries and skipped updates of io_uring tables) are kept. */
+static long translated_copy(struct saved *s, const int *fds, size_t n, int **copy)
+{
+	size_t i;
+	int *k;
+	long r = saved_init(s, n, sizeof(int));
+	if (r) return r;
+	k = s->p;
+	for (i = 0; i < n; i++) {
+		k[i] = __fdmap_kernel(fds[i]);
+		if (fds[i] >= 3 && k[i] < 0) {
+			saved_free(s);
+			return -EBADF;
+		}
+	}
+	*copy = k;
+	return 0;
 }
 
 /* Translates n descriptors at fds in place, saving the originals to save. Negative
- * descriptors (sparse entries of io_uring tables) are kept. On failure, restores. */
+ * descriptors are kept. On failure, restores. */
 static int translate_array(int *fds, size_t n, int *save)
 {
 	size_t i;
@@ -258,23 +288,6 @@ static void restore_array(int *fds, size_t n, const int *save)
 {
 	size_t i;
 	for (i = 0; i < n; i++) fds[i] = save[i];
-}
-
-static long translated_array_syscall(int *fds, size_t n, long nr, long a, long b, long c, long d, long e, long f)
-{
-	struct saved s;
-	long r;
-	/* Nothing to translate; the kernel reports the error for a missing array. */
-	if (!fds || !n) return __syscall_raw(nr, a, b, c, d, e, f);
-	r = saved_init(&s, n);
-	if (r) return r;
-	r = translate_array(fds, n, s.fds);
-	if (!r) {
-		r = __syscall_raw(nr, a, b, c, d, e, f);
-		restore_array(fds, n, s.fds);
-	}
-	saved_free(&s);
-	return r;
 }
 
 static long do_close(long a, int cp)
@@ -313,9 +326,16 @@ static long do_close(long a, int cp)
 
 /* dup2 and dup3. The target is any number chosen by the program: it is the encoding of
  * some kernel descriptor and generation, and the kernel descriptor is made a copy of old
- * with that generation. */
+ * with that generation. A target that is an open descriptor is replaced, as usual. A target
+ * that is not open (closed, or never given out) can be used only if its kernel descriptor
+ * is free: otherwise the kernel descriptor holds an unrelated file, which dup2 would close.
+ * The kernel descriptor of a target is a pseudorandom one, so a target that was not given
+ * out by this libc can be out of the limit of descriptors (EBADF); __musl_fd_from_kernel
+ * gives the number for a chosen kernel descriptor. */
 static long do_dup2(long n, long a, long b, long c)
 {
+	volatile unsigned short *entry = 0;
+	unsigned short before = 0;
 	int target = b, kfd = b;
 	unsigned gen = 0;
 	long r;
@@ -323,14 +343,23 @@ static long do_dup2(long n, long a, long b, long c)
 	if (target >= 3) {
 		kfd = decode(target, &gen);
 		if (kfd < 3) return -EBADF;
-		/* old and target would be the same kernel descriptor with different generations. */
-		if (kfd == a && generation(kfd) != gen) return -EMFILE;
+		entry = &table()[kfd];
+		before = __atomic_load_n(entry, __ATOMIC_RELAXED);
+		if ((before & GEN_MASK) != gen) {
+			/* old and target would be the same kernel descriptor with different generations. */
+			if (kfd == a) return -EMFILE;
+			/* A concurrent open can still take the kernel descriptor after this check. */
+			if (__syscall_raw(SYS_fcntl, kfd, F_GETFD) >= 0) return -EBADF;
+		}
 	}
 	r = __syscall_raw(n, a, kfd, c);
 	if (r < 0) return r;
 	if (target >= 3 && !in_vfork_child()) {
 		visible(kfd);
-		__atomic_store_n(&table()[kfd], gen, __ATOMIC_RELAXED);
+		/* Unless the entry has changed since it was read: the target was closed by another
+		 * thread meanwhile (maybe after the dup2, and the kernel descriptor reused), and the
+		 * generation must not go back to the one of target. */
+		__atomic_compare_exchange_n(entry, &before, gen, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 	}
 	return target;
 }
@@ -359,51 +388,40 @@ static long new_fd_pair(long r, int *fds)
 	return 0;
 }
 
-/* The descriptors of poll are translated in place in the array of the program. If the
- * thread is cancelled in the syscall, the array gets the descriptors of the program back. */
-struct poll_cleanup {
-	struct pollfd *fds;
-	size_t nfds;
-	struct saved *saved;
-};
-
-static void poll_cancelled(void *p)
-{
-	struct poll_cleanup *pc = p;
-	size_t i;
-	for (i = 0; i < pc->nfds; i++) pc->fds[i].fd = pc->saved->fds[i];
-	saved_free(pc->saved);
-}
-
+/* poll gives the kernel a translated copy of the array, so that the array of the program
+ * keeps its descriptors during the call, for other threads and signal handlers too, and
+ * only revents is changed, as by the kernel. */
 static long do_poll(long n, long a, long b, long c, long d, long e, int cp)
 {
-	struct pollfd *fds = (struct pollfd *)a;
+	struct pollfd *fds = (struct pollfd *)a, *k;
 	size_t nfds = b, i, invalid = 0;
 	struct timespec zero = {0};
 	struct saved s;
-	struct poll_cleanup pc = { fds, nfds, &s };
-	long r = saved_init(&s, nfds);
+	long r;
+	/* Nothing to translate; the kernel reports the errors. */
+	if (!fds || !nfds) return raw(n, a, b, c, d, e, 0, cp);
+	r = saved_init(&s, nfds, sizeof *k);
 	if (r) return r;
+	k = s.p;
 	for (i = 0; i < nfds; i++) {
-		int u = s.fds[i] = fds[i].fd;
-		if (u >= 3) {
-			int kfd = __fdmap_kernel(u);
+		k[i] = fds[i];
+		if (fds[i].fd >= 3) {
 			/* The kernel ignores negative descriptors; the entry is reported as POLLNVAL below. */
-			if (kfd < 0) invalid++;
-			fds[i].fd = kfd;
+			k[i].fd = __fdmap_kernel(fds[i].fd);
+			if (k[i].fd < 0) invalid++;
 		}
 	}
 	/* The kernel returns immediately when some descriptor is not open. */
 	if (invalid) c = n == SYS_ppoll ? (long)&zero : 0;
-	pthread_cleanup_push(poll_cancelled, &pc);
-	r = raw(n, a, b, c, d, e, 0, cp);
+	pthread_cleanup_push(saved_cancelled, &s);
+	r = raw(n, (long)k, b, c, d, e, 0, cp);
 	pthread_cleanup_pop(0);
-	for (i = 0; i < nfds; i++) {
-		if (s.fds[i] >= 3 && fds[i].fd < 0) fds[i].revents = POLLNVAL;
-		fds[i].fd = s.fds[i];
+	if (r >= 0) {
+		for (i = 0; i < nfds; i++)
+			fds[i].revents = fds[i].fd >= 3 && k[i].fd < 0 ? POLLNVAL : k[i].revents;
+		r += invalid;
 	}
 	saved_free(&s);
-	if (r >= 0) r += invalid;
 	return r;
 }
 
@@ -482,7 +500,8 @@ static int select_kernel(unsigned v, long nfds)
 {
 	int kfd;
 	if (!v || v - 1 > MASK31) return -2;
-	if (v - 1 >= nfds) return -1;
+	/* No set could hold a descriptor >= FD_SETSIZE before, so such a bound means all of them. */
+	if (nfds < FD_SETSIZE && v - 1 >= nfds) return -1;
 	kfd = __fdmap_kernel(v - 1);
 	return kfd < 0 ? -2 : kfd;
 }
@@ -574,27 +593,43 @@ static long do_select(long n, long a, long b, long c, long d, long e, long f, in
 	return r;
 }
 
-static size_t cmsg_count_fds(struct msghdr *m)
+/* The number of descriptors in a SCM_RIGHTS message, 0 for other messages, or -1 if the
+ * message does not fit in the control buffer: the kernel fails sendmsg with EINVAL then,
+ * like for a length shorter than the header. CMSG_NXTHDR checks only that the next header
+ * fits. */
+static long cmsg_fds(const struct msghdr *m, const struct cmsghdr *cm)
+{
+	size_t room = (const char *)m->msg_control + m->msg_controllen - (const char *)cm;
+	if (cm->cmsg_len < sizeof(struct cmsghdr) || cm->cmsg_len > room) return -1;
+	if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) return 0;
+	if (cm->cmsg_len < CMSG_LEN(0)) return -1;
+	return (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+}
+
+static long cmsg_count_fds(struct msghdr *m)
 {
 	struct cmsghdr *cm;
-	size_t n = 0;
-	if (!m->msg_control) return 0;
-	for (cm = CMSG_FIRSTHDR(m); cm; cm = CMSG_NXTHDR(m, cm))
-		if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS)
-			n += (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+	long n = 0, k;
+	if (!m || !m->msg_control) return 0;
+	for (cm = CMSG_FIRSTHDR(m); cm; cm = CMSG_NXTHDR(m, cm)) {
+		if ((k = cmsg_fds(m, cm)) < 0) return -EINVAL;
+		n += k;
+	}
 	return n;
 }
 
-/* Calls fn on every array of descriptors in SCM_RIGHTS messages. */
+/* Calls fn on every array of descriptors in SCM_RIGHTS messages. The messages have been
+ * checked by cmsg_count_fds (or written by the kernel); a message that does not fit ends
+ * the walk. */
 static long cmsg_for_each(struct msghdr *m, long (*fn)(int *, size_t, void *), void *arg)
 {
 	struct cmsghdr *cm;
-	long r;
-	if (!m->msg_control) return 0;
-	for (cm = CMSG_FIRSTHDR(m); cm; cm = CMSG_NXTHDR(m, cm))
-		if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS)
-			if ((r = fn((int *)CMSG_DATA(cm), (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int), arg)))
-				return r;
+	long r, k;
+	if (!m || !m->msg_control) return 0;
+	for (cm = CMSG_FIRSTHDR(m); cm; cm = CMSG_NXTHDR(m, cm)) {
+		if ((k = cmsg_fds(m, cm)) < 0) return 0;
+		if (k && (r = fn((int *)CMSG_DATA(cm), k, arg))) return r;
+	}
 	return 0;
 }
 
@@ -636,17 +671,25 @@ static long msgs_for_each(long n, long b, size_t count, long (*fn)(int *, size_t
 {
 	size_t i;
 	long r;
+	if (!b) return 0;
 	if (n == SYS_sendmsg) return cmsg_for_each((struct msghdr *)b, fn, arg);
 	for (i = 0; i < count; i++)
 		if ((r = cmsg_for_each(&((struct mmsghdr *)b)[i].msg_hdr, fn, arg))) return r;
 	return 0;
 }
 
+/* The number of descriptors to translate, or a negative error. A missing message is given
+ * to the kernel, which reports EFAULT. */
 static long msgs_count_fds(long n, long b, size_t count)
 {
-	size_t i, total = 0;
+	size_t i;
+	long total = 0, k;
+	if (!b) return 0;
 	if (n == SYS_sendmsg) return cmsg_count_fds((struct msghdr *)b);
-	for (i = 0; i < count; i++) total += cmsg_count_fds(&((struct mmsghdr *)b)[i].msg_hdr);
+	for (i = 0; i < count; i++) {
+		if ((k = cmsg_count_fds(&((struct mmsghdr *)b)[i].msg_hdr)) < 0) return k;
+		total += k;
+	}
 	return total;
 }
 
@@ -672,16 +715,17 @@ static void sendmsg_restore(void *p)
 /* sendmsg and sendmmsg: the descriptors in SCM_RIGHTS are translated in place. */
 static long do_sendmsg(long n, long a, long b, long c, long d, int cp)
 {
-	size_t total;
+	long total;
 	struct saved s;
 	struct cmsg_cursor cur;
 	struct sendmsg_cleanup sc = { n, b, c, &cur, &s };
 	long r;
 	ARG(a);
 	total = msgs_count_fds(n, b, c);
+	if (total < 0) return total;
 	if (!total) return raw(n, a, b, c, d, 0, 0, cp);
-	if ((r = saved_init(&s, total))) return r;
-	cur.save = s.fds;
+	if ((r = saved_init(&s, total, sizeof(int)))) return r;
+	cur.save = s.p;
 	cur.pos = 0;
 	r = msgs_for_each(n, b, c, cmsg_translate, &cur);
 	if (!r) {
@@ -710,29 +754,54 @@ static long do_ioctl(long a, long b, long c)
 	return __syscall_raw(SYS_ioctl, a, b, c);
 }
 
+/* The arrays of descriptors of io_uring_register are only read by the kernel, so they may be
+ * in read-only memory, or shared with other threads: the kernel gets translated copies, and
+ * copies of the structures that point to them. */
+static long register_copy(long a, long b, const int *fds, size_t n, void *arg, unsigned long long *slot, long d)
+{
+	struct saved s;
+	int *k;
+	long r;
+	/* Nothing to translate; the kernel reports the errors. */
+	if (!fds || !n) return __syscall_raw(SYS_io_uring_register, a, b, arg, d);
+	if ((r = translated_copy(&s, fds, n, &k))) return r;
+	if (slot) *slot = (unsigned long)k;
+	else arg = k;
+	r = __syscall_raw(SYS_io_uring_register, a, b, arg, d);
+	saved_free(&s);
+	return r;
+}
+
 static long do_io_uring_register(long a, long b, long c, long d)
 {
 	unsigned op = b;
 	if (!(op & FDMAP_IORING_REGISTER_USE_REGISTERED_RING)) ARG(a);
 	switch (op & ~FDMAP_IORING_REGISTER_USE_REGISTERED_RING) {
 	case FDMAP_IORING_REGISTER_FILES:
-		return translated_array_syscall((int *)c, d, SYS_io_uring_register, a, b, c, d, 0, 0);
+		return register_copy(a, b, (const int *)c, d, (void *)c, 0, d);
 	case FDMAP_IORING_REGISTER_EVENTFD:
 	case FDMAP_IORING_REGISTER_EVENTFD_ASYNC:
-		return translated_array_syscall((int *)c, 1, SYS_io_uring_register, a, b, c, d, 0, 0);
+		return register_copy(a, b, (const int *)c, 1, (void *)c, 0, d);
 	case FDMAP_IORING_REGISTER_FILES_UPDATE: {
-		struct { unsigned offset, resv; unsigned long long fds; } *u = (void *)c;
-		return translated_array_syscall((int *)(unsigned long)u->fds, d, SYS_io_uring_register, a, b, c, d, 0, 0);
+		struct { unsigned offset, resv; unsigned long long fds; } u;
+		if (!c) break;
+		memcpy(&u, (void *)c, sizeof u);
+		return register_copy(a, b, (const int *)(unsigned long)u.fds, d, &u, &u.fds, d);
 	}
 	case FDMAP_IORING_REGISTER_FILES2: {
-		struct { unsigned nr, flags; unsigned long long resv2, data, tags; } *rr = (void *)c;
+		struct { unsigned nr, flags; unsigned long long resv2, data, tags; } rr;
+		/* The kernel checks the size of the structure. */
+		if (!c || d != sizeof rr) break;
+		memcpy(&rr, (void *)c, sizeof rr);
 		/* A sparse table has nr empty entries and no array of descriptors. */
-		if (rr->flags & FDMAP_IORING_RSRC_REGISTER_SPARSE) break;
-		return translated_array_syscall((int *)(unsigned long)rr->data, rr->nr, SYS_io_uring_register, a, b, c, d, 0, 0);
+		if (rr.flags & FDMAP_IORING_RSRC_REGISTER_SPARSE) break;
+		return register_copy(a, b, (const int *)(unsigned long)rr.data, rr.nr, &rr, &rr.data, d);
 	}
 	case FDMAP_IORING_REGISTER_FILES_UPDATE2: {
-		struct { unsigned offset, resv; unsigned long long data, tags; unsigned nr, resv2; } *u = (void *)c;
-		return translated_array_syscall((int *)(unsigned long)u->data, u->nr, SYS_io_uring_register, a, b, c, d, 0, 0);
+		struct { unsigned offset, resv; unsigned long long data, tags; unsigned nr, resv2; } u;
+		if (!c || d != sizeof u) break;
+		memcpy(&u, (void *)c, sizeof u);
+		return register_copy(a, b, (const int *)(unsigned long)u.data, u.nr, &u, &u.data, d);
 	}
 	case FDMAP_IORING_REGISTER_RING_FDS: {
 		/* An array of struct io_uring_rsrc_update with the ring descriptor in data. */
@@ -740,6 +809,7 @@ static long do_io_uring_register(long a, long b, long c, long d)
 		size_t i, n = d;
 		long r;
 		if (n > sizeof copy / sizeof copy[0]) return -EINVAL; /* IO_RINGFD_REG_MAX */
+		if (!u) break;
 		for (i = 0; i < n; i++) {
 			long fd = (int)u[i].data;
 			copy[i] = u[i];
@@ -825,24 +895,50 @@ static long do_unshare(long a)
 	return r;
 }
 
+static void close_range_mark(volatile unsigned short *gens, unsigned first, unsigned last)
+{
+	unsigned kfd;
+	for (kfd = first; kfd <= last; kfd++) {
+		unsigned short cur = __atomic_load_n(&gens[kfd], __ATOMIC_RELAXED);
+		while (!__atomic_compare_exchange_n(&gens[kfd], &cur, ((cur + 1) & GEN_MASK) | GEN_CLOSING,
+		                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	}
+}
+
 /* Closes the kernel descriptors from first to last, or sets their close-on-exec flag, and
- * invalidates the program-visible descriptors of the closed ones. The generations are
- * changed after the kernel has closed the descriptors, so a descriptor opened
- * concurrently by another thread may become invalid, but a stale descriptor never remains
- * valid. Only the descriptors that were ever made visible to the program can have stale
- * program-visible descriptors. The child of vfork must not change the generations. */
+ * invalidates the program-visible descriptors of the closed ones. Like in do_close, they
+ * are invalidated before the kernel closes them, and marked as being closed until it has:
+ * a stale descriptor never reaches a file that reuses the kernel descriptor, and one that
+ * another thread opens after the kernel has closed the old file stays valid. Only the
+ * descriptors that were ever made visible to the program can have program-visible
+ * descriptors; the ones made visible during the call are invalidated after it, as the kernel
+ * may have closed them. The child of vfork must not change the generations. */
 static long close_kernel_range(unsigned first, unsigned last, unsigned flags)
 {
-	long r = __syscall_raw(SYS_close_range, first, last, flags);
-	if (!r && !(flags & FDMAP_CLOSE_RANGE_CLOEXEC) && !in_vfork_child()) {
-		volatile unsigned short *gens = table();
-		unsigned kfd, max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
-		if (last > max) last = max;
-		for (kfd = first; kfd <= last; kfd++) {
-			unsigned short cur = __atomic_load_n(&gens[kfd], __ATOMIC_RELAXED);
-			while (!__atomic_compare_exchange_n(&gens[kfd], &cur, ((cur + 1) & GEN_MASK) | (cur & GEN_CLOSING),
-			                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-		}
+	volatile unsigned short *gens;
+	unsigned kfd, max, top;
+	long r;
+	if ((flags & FDMAP_CLOSE_RANGE_CLOEXEC) || in_vfork_child())
+		return __syscall_raw(SYS_close_range, first, last, flags);
+	/* The call cannot fail after the descriptors are invalidated: the flags and the range
+	 * are valid, and this checks that the kernel has close_range. */
+	r = __syscall_raw(SYS_close_range, -1U, -1U, 0);
+	if (r) return r;
+	gens = table();
+	max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+	top = last < max ? last : max;
+	if (first <= top) close_range_mark(gens, first, top);
+	r = __syscall_raw(SYS_close_range, first, last, flags);
+	if (first <= top)
+		for (kfd = first; kfd <= top; kfd++)
+			__atomic_fetch_and(&gens[kfd], (unsigned short)~GEN_CLOSING, __ATOMIC_RELAXED);
+	max = __atomic_load_n(&max_visible_kfd, __ATOMIC_RELAXED);
+	if (last > max) last = max;
+	if (top < first) top = first - 1;
+	for (kfd = top + 1; kfd <= last; kfd++) {
+		unsigned short cur = __atomic_load_n(&gens[kfd], __ATOMIC_RELAXED);
+		while (!__atomic_compare_exchange_n(&gens[kfd], &cur, ((cur + 1) & GEN_MASK) | (cur & GEN_CLOSING),
+		                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 	}
 	return r;
 }
@@ -954,7 +1050,15 @@ hidden long __fdmap_syscall(long n, long a, long b, long c, long d, long e, long
 	case FDMAP_AT1:
 		AT_ARG(b, c);
 		break;
-	case FDMAP_STRICT0_RET:
+	case FDMAP_OPENAT2:
+		/* The kernel ignores the directory descriptor of an absolute path, unless the path
+		 * is resolved in the root given by it. The structure is read only for such a path
+		 * with a descriptor that is not open. */
+		if ((int)a >= 3 && __fdmap_kernel(a) < 0) {
+			const unsigned long long *how = (const void *)c;
+			if (!how || (unsigned long)d < 3 * sizeof *how || (how[2] & FDMAP_RESOLVE_IN_ROOT)) return -EBADF;
+			AT_ARG(a, b);
+		}
 		ARG(a);
 		return __fdmap_new_fd(raw(n, a, b, c, d, e, f, cp));
 	case FDMAP_CLOSE:

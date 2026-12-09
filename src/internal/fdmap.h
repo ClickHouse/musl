@@ -22,8 +22,17 @@
 
 #include <sys/syscall.h>
 
+/* The translation is implemented for x86_64 and aarch64, the architectures that ClickHouse is
+ * built for. Others have syscalls that it does not know about (mmap2, _llseek, socketcall, the
+ * time64 variants), assembly that makes syscalls with descriptors (vfork, pipe, lseek of x32),
+ * and syscall arguments wider than long (x32), so it is disabled for them, and the syscall
+ * layer is the one of musl. */
 #ifndef FD_RANDOMIZATION
+#if (defined(__x86_64__) && !defined(__ILP32__)) || defined(__aarch64__)
 #define FD_RANDOMIZATION 1
+#else
+#define FD_RANDOMIZATION 0
+#endif
 #endif
 
 #define FDMAP_NONE 0
@@ -36,7 +45,7 @@
 #define FDMAP_AT0_RET 7      /* same, returns a new descriptor */
 #define FDMAP_AT0_AT2 8      /* a and c are directory descriptors for the paths b and d */
 #define FDMAP_AT1 9          /* b is a directory descriptor for the path c */
-#define FDMAP_STRICT0_RET 10 /* a is a directory descriptor used even for absolute paths */
+#define FDMAP_OPENAT2 10     /* openat2: like FDMAP_AT0_RET, but RESOLVE_IN_ROOT uses a for absolute paths */
 #define FDMAP_CLOSE 11
 #define FDMAP_DUP2 12
 #define FDMAP_FCNTL 13
@@ -233,7 +242,7 @@ static inline __attribute__((always_inline)) int __fdmap_kind(long n)
 
 #ifdef SYS_openat2
 	case SYS_openat2:
-		return FDMAP_STRICT0_RET;
+		return FDMAP_OPENAT2;
 #endif
 
 	case SYS_close: return FDMAP_CLOSE;
