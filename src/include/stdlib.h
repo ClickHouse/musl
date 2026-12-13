@@ -8,6 +8,12 @@
 #define wctomb __wctomb
 hidden int __wctomb(char *, wchar_t);
 
+/* The program gets no variable from getenv (see src/env/getenv.c), but libc
+ * reads TZ, PATH for execvp, HOME for glob and so on. Inside libc its name
+ * stands for this hidden function, which does the lookup. */
+#define getenv __getenv
+hidden char *__getenv(const char *);
+
 hidden int __putenv(char *, size_t, char *);
 hidden void __env_rm_add(char *, char *);
 hidden int __mkostemps(char *, int, int);
