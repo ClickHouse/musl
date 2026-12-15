@@ -329,6 +329,10 @@ static long do_close(long a, int cp)
  * with that generation. A target that is an open descriptor is replaced, as usual. A target
  * that is not open (closed, or never given out) can be used only if its kernel descriptor
  * is free: otherwise the kernel descriptor holds an unrelated file, which dup2 would close.
+ * A check that it is free followed by dup2 would race with another thread that opens a
+ * file and gets that number in between: dup2 would close that file. So such a target is
+ * taken by F_DUPFD from its kernel descriptor, which gives the lowest free number from it
+ * atomically: the target is taken only if that number is its kernel descriptor.
  * The kernel descriptor of a target is a pseudorandom one, so a target that was not given
  * out by this libc can be out of the limit of descriptors (EBADF); __musl_fd_from_kernel
  * gives the number for a chosen kernel descriptor. */
@@ -336,7 +340,7 @@ static long do_dup2(long n, long a, long b, long c)
 {
 	volatile unsigned short *entry = 0;
 	unsigned short before = 0;
-	int target = b, kfd = b;
+	int target = b, kfd = b, reserved = 0;
 	unsigned gen = 0;
 	long r;
 	ARG(a);
@@ -348,18 +352,35 @@ static long do_dup2(long n, long a, long b, long c)
 		if ((before & GEN_MASK) != gen) {
 			/* old and target would be the same kernel descriptor with different generations. */
 			if (kfd == a) return -EMFILE;
-			/* A concurrent open can still take the kernel descriptor after this check. */
-			if (__syscall_raw(SYS_fcntl, kfd, F_GETFD) >= 0) return -EBADF;
+			if (n == SYS_dup3 && (c & ~O_CLOEXEC)) return -EINVAL;
+			r = __syscall_raw(SYS_fcntl, a, n == SYS_dup3 && (c & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, kfd);
+			/* The kernel descriptor is out of the limit of descriptors (EINVAL), or it and
+			 * all the numbers after it are taken (EMFILE). */
+			if (r == -EINVAL || r == -EMFILE) return -EBADF;
+			if (r < 0) return r;
+			if (r != kfd) {
+				__syscall_raw(SYS_close, r);
+				return -EBADF;
+			}
+			reserved = 1;
 		}
 	}
-	r = __syscall_raw(n, a, kfd, c);
-	if (r < 0) return r;
+	if (!reserved) {
+		r = __syscall_raw(n, a, kfd, c);
+		if (r < 0) return r;
+	}
 	if (target >= 3 && !in_vfork_child()) {
 		visible(kfd);
-		/* Unless the entry has changed since it was read: the target was closed by another
-		 * thread meanwhile (maybe after the dup2, and the kernel descriptor reused), and the
-		 * generation must not go back to the one of target. */
-		__atomic_compare_exchange_n(entry, &before, gen, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		if (reserved) {
+			/* Only this thread has the new descriptor, and the previous one with this number
+			 * is closed, even if the thread that closed it has not removed the mark yet. */
+			__atomic_store_n(entry, gen, __ATOMIC_RELAXED);
+		} else {
+			/* Unless the entry has changed since it was read: the target was closed by another
+			 * thread meanwhile (maybe after the dup2, and the kernel descriptor reused), and
+			 * the generation must not go back to the one of target. */
+			__atomic_compare_exchange_n(entry, &before, gen, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		}
 	}
 	return target;
 }
