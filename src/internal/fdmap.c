@@ -333,6 +333,7 @@ static long do_close(long a, int cp)
  * file and gets that number in between: dup2 would close that file. So such a target is
  * taken by F_DUPFD from its kernel descriptor, which gives the lowest free number from it
  * atomically: the target is taken only if that number is its kernel descriptor.
+ * In the child of vfork, the target is always placed by dup2 (see below).
  * The kernel descriptor of a target is a pseudorandom one, so a target that was not given
  * out by this libc can be out of the limit of descriptors (EBADF); __musl_fd_from_kernel
  * gives the number for a chosen kernel descriptor. */
@@ -349,7 +350,13 @@ static long do_dup2(long n, long a, long b, long c)
 		if (kfd < 3) return -EBADF;
 		entry = &table()[kfd];
 		before = __atomic_load_n(entry, __ATOMIC_RELAXED);
-		if ((before & GEN_MASK) != gen) {
+		/* The child of vfork has its own table of descriptors, a copy of the one of the parent,
+		 * and only one thread, so nothing can open a file at the kernel descriptor of the target
+		 * concurrently, and the target is placed there by dup2 itself. The generations, which it
+		 * shares with the parent, are of no use here: another thread of the parent can close its
+		 * descriptor with this number after the copy, which changes the generation while the
+		 * descriptor of the child is still open, and F_DUPFD below would fail for it. */
+		if ((before & GEN_MASK) != gen && !in_vfork_child()) {
 			/* old and target would be the same kernel descriptor with different generations. */
 			if (kfd == a) return -EMFILE;
 			if (n == SYS_dup3 && (c & ~O_CLOEXEC)) return -EINVAL;
