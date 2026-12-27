@@ -125,8 +125,10 @@ int __clock_offset_of_timerfd(int fd, long long *off)
 	 * /proc/thread-self requires Linux 3.17. */
 	char path[48] = "/proc/thread-self/fdinfo/";
 	struct timerfd_ctx c;
-	if (fd < 0) return -EBADF;
-	format_uint(path + strlen(path), fd);
+	/* The names in /proc/thread-self/fdinfo are kernel descriptors. */
+	int kfd = __fdmap_kernel(fd);
+	if (kfd < 0) return -EBADF;
+	format_uint(path + strlen(path), kfd);
 	int r = for_each_line(path, timerfd_line, &c);
 	/* ENOENT for an open descriptor: no /proc, or a kernel without
 	 * /proc/thread-self. The error propagates rather than arming the
